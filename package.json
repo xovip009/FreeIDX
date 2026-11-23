@@ -20,9 +20,14 @@
     "i18n:progress": "node scripts/i18n-progress.mjs",
     "fonts:build": "node scripts/gen-font-subset.mjs",
     "fonts:check": "node scripts/check-fonts.mjs",
-    "images:optimize": "python scripts/optimize-images.py"
+    "icon:pwa": "node scripts/gen-pwa-icons.mjs",
+    "images:optimize": "python scripts/optimize-images.py",
+    "backup:d1": "node scripts/backup-d1.mjs",
+    "restore:d1": "node scripts/restore-d1.mjs",
+    "package:release": "node scripts/package-release.mjs"
   },
   "devDependencies": {
+    "@napi-rs/canvas": "^1.2.0",
     "eslint": "^9.34.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "fontkit": "^2.0.4",

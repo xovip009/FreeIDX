@@ -52,6 +52,8 @@ import type {
   VipPlanRow,
   VFeeSetting,
   AdminNoticeRow,
+  AiAuditData,
+  SlowQueryData,
 } from './types';
 
 const qs = (input: Record<string, string | number | undefined>): string => {
@@ -230,6 +232,47 @@ export const modThreads = (body: ModThreadsReq) =>
 export const getModlogs = (q: { uid?: number; page?: number; size?: number }) =>
   apiGet<PageData<ModlogRow>>(`/api/admin/modlogs${qs(q)}`);
 
+/** AI 调用审计看板（A1）：分页 + 汇总统计 + 按 provider 分组 */
+export const getAiAudit = (q: { uid?: number; provider?: string; action?: string; page?: number; size?: number }) =>
+  apiGet<AiAuditData>(`/api/admin/ai/audit${qs(q)}`);
+
+/** 慢查询监控（C3）：分页 + 汇总统计 */
+export const getSlowQueries = (q: { page?: number; size?: number }) =>
+  apiGet<SlowQueryData>(`/api/admin/slow-queries${qs(q)}`);
+/** 清空慢查询记录 */
+export const clearSlowQueries = () => apiSend<{ cleared: number }>('DELETE', '/api/admin/slow-queries');
+
+/**
+ * M1 数据导出（用户/主题/回帖 → CSV/JSON）。
+ * CSV 返回原始文本（Blob 下载）；JSON 返回分页对象（前端循环推进全量后拼下载）。
+ * fid 仅对 threads/posts 生效（users 忽略）；size 上限 100（服务端截断）。
+ */
+export type ExportKind = 'users' | 'threads' | 'posts';
+/** JSON 导出单页回包 */
+export interface ExportPage<T> {
+  total: number;
+  page: number;
+  size: number;
+  totalPage: number;
+  list: T[];
+}
+/** CSV 下载：fetch 拿 text（apiGet 走 JSON 解包不适用） */
+export async function exportCsv(kind: ExportKind, opts: { fid?: number } = {}): Promise<Blob> {
+  const p = new URLSearchParams({ format: 'csv', size: '100' });
+  if (opts.fid && opts.fid > 0) p.set('fid', String(opts.fid));
+  const res = await fetch(`/api/admin/export/${kind}?${p.toString()}`, {
+    credentials: 'include',
+    headers: { accept: 'text/csv' },
+  });
+  if (!res.ok) throw new Error(`export ${res.status}`);
+  return new Blob([await res.text()], { type: 'text/csv;charset=utf-8' });
+}
+/** JSON 导出：走信封解包的分页查询 */
+export function exportJson(kind: ExportKind, q: { fid?: number; page?: number; size?: number }): Promise<ExportPage<Record<string, unknown>>> {
+  return apiGet<ExportPage<Record<string, unknown>>>(`/api/admin/export/${kind}${qs({ format: 'json', ...q })}`);
+}
+
+
 export const getRuntime = () => apiGet<RuntimeData>('/api/admin/runtime');
 /** 只清 forumlist/grouplist/setting/runtime 四个键（user:{uid} 与 ext:*:config 不动；thread_top_list 缓存键已随直查 bbs_thread_top 方案移除） */
 export const clearCache = () => apiSend<{ cleared: number }>('POST', '/api/admin/cache/clear');
@@ -366,6 +409,9 @@ export const getCheckThreads = (q: { ok: 0 | -1; page?: number; size?: number })
 /** 回帖审核队列：ok=0 待审 / -1 未通过（isfirst=0） */
 export const getCheckPosts = (q: { ok: 0 | -1; page?: number; size?: number }) =>
   apiGet<PageData<AdminCheckPostRow>>(`/api/admin/check/posts${qs(q)}`);
+/** 批量审核（D2）：待审队列通过/驳回。act=0 主题 / 1 回帖 / 2 用户；后端单请求 ≤8 条，remaining 续传 */
+export const batchCheck = (body: { act: 0 | 1 | 2; ids: number[]; opt: 1 | -1 }) =>
+  apiSend<{ success: number; failed: number; remaining: number }>('POST', '/api/admin/check/batch', body);
 /** 用户审核队列：ok=0 待审 / -1 未通过（行投影同后台用户列表） */
 export const getCheckUsers = (q: { ok: 0 | -1; page?: number; size?: number }) =>
   apiGet<PageData<AdminUserRow>>(`/api/admin/check/users${qs(q)}`);

@@ -336,7 +336,15 @@ describe('POST /api/auth/login', () => {
 
   it('IP×账号连续失败 5 次 → 第 6 次锁定 -7；成功后计数清除', async () => {
     const user = { uid: 1, gid: 2, password: md5Hex('deadbeef'.repeat(4) + 's'), salt: 's', token_version: 0, avatar: 0, username: 'admin', email: 'a@b.com' };
-    const { env } = envFor([{ test: /FROM bbs_user WHERE email = \?/, first: user }]);
+    /* login_fail 走 L2（bbs_cache，C2 跨实例权威）：状态化 mock，REPLACE 持久化、SELECT 回读 */
+    const cacheStore = new Map<string, string>();
+    const cacheRules: SqlRule[] = [
+      /* SELECT 返回 D1 行对象 { v }（非裸值），否则 cache.get 的 JSON.parse(row.v) 拿到 undefined 抛错 */
+      { test: /SELECT v FROM bbs_cache/, first: (p: readonly unknown[]) => { const v = cacheStore.get(String(p[0])); return v === undefined ? null : { v }; } },
+      { test: /REPLACE INTO bbs_cache/, apply: (p) => void cacheStore.set(String(p[0]), String(p[1])) },
+      { test: /DELETE FROM bbs_cache/, apply: (p) => void cacheStore.delete(String(p[0])) },
+    ];
+    const { env } = envFor([...cacheRules, { test: /FROM bbs_user WHERE email = \?/, first: user }]);
     for (let i = 0; i < 5; i++) {
       const { json } = await post('/api/auth/login', { account: 'A@B.com', password: CLIENT_PW }, env);
       expect(json.code).toBe(Code.FORM_PASSWORD_MISMATCH);

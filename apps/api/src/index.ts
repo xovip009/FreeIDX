@@ -12,6 +12,7 @@ import { edgeCache, setSwrDispatcher, shellCache } from './core/cache/edge';
 import { ok, handleError, handleNotFound } from './middleware/envelope';
 import { runlevel } from './middleware/runlevel';
 import { csrf } from './middleware/csrf';
+import { securityHeaders } from './middleware/security';
 import { banGuard } from './middleware/ban';
 import { adminGuard } from './middleware/admin';
 import { canonicalHostRedirect } from './middleware/canonical-host';
@@ -58,6 +59,7 @@ import { adminPointRoutes } from './modules/admin/points';
 import { adminNoticeRoutes } from './modules/admin/notices';
 import { adminVRoutes } from './modules/admin/v';
 import { adminMcpRoutes } from './modules/admin/mcp';
+import { adminExportRoutes } from './modules/admin/export';
 import { registerCard } from './extensions/card';
 import { registerStripe } from './extensions/stripe';
 import { registerPaypal } from './extensions/paypal';
@@ -73,9 +75,14 @@ type AppEnv = { Bindings: Env; Variables: { db: D1b; cache: Cache; runlevel: num
 
 const app = new Hono<AppEnv>();
 
+// B1 安全响应头：最外层挂载 —— 在 D1/cors/边缘缓存之前注册，next() 回卷后仍补头，
+// 因此边缘缓存命中、错误响应、404 全部带上安全头（含 CSP 仅对 HTML）。
+app.use('*', securityHeaders());
+
 // per-request D1 封装挂载（查询计数器随请求生命周期，§7 预算守卫）
 app.use('*', async (c, next) => {
   c.set('db', D1b.of(c.env.DB));
+  c.get('db').setMeta({ path: c.req.path }); // C3 慢查询记录归属接口
   c.set('cache', new Cache(c.env, c.get('db')));
   await next();
   const stats = c.get('db').stats;
@@ -208,6 +215,69 @@ app.get('/api/health', (c) => {
   return ok(c, 'ok', { data: { status: 'ok', version: '0.1.0', queries: db.stats.d1Queries } });
 });
 
+/**
+ * P3 健康检查（公开，无鉴权、零 D1 语句）：供 Cloudflare 监控/告警探针。
+ * 直接探测三个 binding 的连通性。
+ *
+ * 注意：per-request 中间件 `c.set('db', D1b.of(c.env.DB))` 只把 D1b 写到 context variables，
+ * **不改写 `c.env.DB`**——所以这里读 `c.env.DB` 就是原生 D1Database（不经 D1b 包装），
+ * 探针 `SELECT 1` 不会触发 D1b 的 slow_query 副作用、也不受 50 条预算闸影响。
+ *
+ * 探测策略（每依赖独立 fail-soft）：
+ *   D1 → `prepare('SELECT 1').first()`（命中 L0 缓存或真实 D1，只关心是否抛错）；
+ *   KV → `get('healthz:sentinel')`（命中 L0 即免一次往返，仍验证命名空间可达）；
+ *   R2 → `head('healthz/sentinel')`（404 也算桶在线）。
+ * 任一失败 ⇒ 503 + status=degraded；全通 ⇒ 200 + status=ok。
+ */
+app.get('/healthz', async (c) => {
+  const probes: { name: string; check: () => Promise<boolean> }[] = [
+    {
+      name: 'd1',
+      check: async () => {
+        try {
+          await c.env.DB.prepare('SELECT 1').first();
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    },
+    {
+      name: 'kv',
+      check: async () => {
+        try {
+          await c.env.CACHE.get('healthz:sentinel');
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    },
+    {
+      name: 'r2',
+      check: async () => {
+        try {
+          // head 返回 R2Object（在线）或 null（对象缺失但桶在线）都算可达；抛错 = 桶不可达
+          await c.env.FILES.head('healthz/sentinel');
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    },
+  ];
+  const [d1, kv, r2] = await Promise.all(probes.map((p) => p.check()));
+  const status = d1 && kv && r2 ? 'ok' : 'degraded';
+  return c.json(
+    {
+      status,
+      deps: { d1, kv, r2 },
+      ts: Math.floor(Date.now() / 1000),
+    },
+    status === 'ok' ? 200 : 503,
+  );
+});
+
 // M1 只读接口（T1-4）；写接口/鉴权在 M2 挂载
 app.route('/', bootstrapRoutes());
 app.route('/', threadRoutes());
@@ -270,6 +340,8 @@ app.route('/', adminCheckRoutes());
 app.route('/', adminVRoutes());
 // MCP 服务（插件 id=mcp）后台：个人访问令牌 CRUD（明文只在创建响应出现一次）
 app.route('/', adminMcpRoutes());
+// M1 后台数据导出（用户/主题/回帖 → CSV/JSON，分页推进，D1 预算受控）
+app.route('/', adminExportRoutes());
 // SEO 核心保底（robots.txt 装配引擎，§16.4 不可停用）
 app.route('/', seoCoreRoutes());
 // 后续模块逐个挂载（forum/post/my/mod/attach/admin/kv）
@@ -366,6 +438,18 @@ async function injectShell(
      * 内页标题在 JS 就绪后由前端路由覆写，两边都用 shared/site-text 的口径，不会前后不一致。
      * 注意**不给** canonical：壳页服务的是任意深链，写死首页地址会让搜索引擎把深链都收敛到首页。
      */
+    /* S2 壳页 JSON-LD（WebSite 级）：爬虫走 prerender 已按 kind 注入 DiscussionForumPosting/
+     * BreadcrumbList；人类深链落壳页时只补站点级 WebSite 一条——不写死 canonical（见上方说明），
+     * 故此处亦不带 url（搜索引擎据页面实际 URL 解析，避免把深链收敛到首页）。
+     * 与爬虫侧 headContribution 的 WebSite 同形，保持两边结构化数据口径一致。 */
+    const jsonLdHtml = site
+      ? `<script type="application/ld+json">${JSON.stringify({
+          '@context': 'https://schema.org',
+          '@type': 'WebSite',
+          name: site.title,
+          description: site.description || undefined,
+        }).replace(/</g, '\\u003c')}</script>`
+      : '';
     const metaHtml = site
       ? [
           /* 站点图标前置注入（后台 favicon_url，R2 site/ 直链）：浏览器解析到 link 后
@@ -377,6 +461,7 @@ async function injectShell(
           `<meta property="og:type" content="website">`,
           `<meta property="og:title" content="${escAttr(site.title)}">`,
           site.description ? `<meta property="og:description" content="${escAttr(site.description)}">` : '',
+          jsonLdHtml,
         ].join('')
       : '';
     const shell =

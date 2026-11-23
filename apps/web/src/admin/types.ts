@@ -253,6 +253,77 @@ export interface ModlogRow {
   create_date: number;
 }
 
+/* ---------------- AI 调用审计（A1） ---------------- */
+
+/** GET /api/admin/ai/audit 列表行（bbs_ai_audit） */
+export interface AiAuditRow {
+  id: number;
+  uid: number;
+  provider: string;
+  model: string;
+  action: string;
+  stream: number;
+  ok: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cost: number;
+  ms: number;
+  error: string;
+  create_date: number;
+}
+
+/** 汇总口径：调用 / 成功 / 失败率 / token / 成本 / 平均耗时 */
+export interface AiAuditAgg {
+  calls: number;
+  okCalls: number;
+  failRate: number;
+  totalTokens: number;
+  totalCost: number;
+  avgMs: number;
+}
+
+export interface AiAuditProviderStat extends AiAuditAgg {
+  provider: string;
+}
+
+export interface AiAuditData {
+  total: number;
+  page: number;
+  size: number;
+  totalPage: number;
+  list: AiAuditRow[];
+  stats: AiAuditAgg;
+  today: AiAuditAgg;
+  byProvider: AiAuditProviderStat[];
+}
+
+/* ---------------- 慢查询监控（C3） ---------------- */
+
+/** GET /api/admin/slow-queries 列表行（bbs_slow_query；sql 为模板含 ? 占位符，不记参数） */
+export interface SlowQueryRow {
+  id: number;
+  ms: number;
+  sql: string;
+  path: string;
+  create_date: number;
+}
+
+export interface SlowQueryStats {
+  maxMs: number;
+  avgMs: number;
+  today: number;
+}
+
+export interface SlowQueryData {
+  total: number;
+  page: number;
+  size: number;
+  totalPage: number;
+  list: SlowQueryRow[];
+  stats: SlowQueryStats;
+}
+
 /* ---------------- 内容审核（后台） ---------------- */
 
 /** GET /api/admin/check/threads|recycle 行（作者为 LEFT JOIN，用户已删为 null） */
@@ -312,6 +383,9 @@ interface AdminGroupStat {
 export interface RuntimeData {
   totals: { users: number; threads: number; posts: number; attachs: number };
   today: { threads: number; posts: number; users: number };
+  /** A2 运营指标：待审核三队列（ok=0）+ 今日慢查询/AI 调用 */
+  pending: { threads: number; posts: number; users: number };
+  ops: { slowToday: number; aiToday: number };
   online: number;
   online_window: number;
   runtime_cache: Record<string, number>;

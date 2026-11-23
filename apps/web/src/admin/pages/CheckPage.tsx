@@ -12,6 +12,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { checkAudit, fmtDate, recycleThread } from '../../lib/api';
 import { apiErrorMessage } from '../../lib/errors';
 import {
+  batchCheck,
   getCheckPosts,
   getCheckRecycle,
   getCheckSetting,
@@ -87,6 +88,91 @@ function useRowAction() {
   return { flash, busyId, run };
 }
 
+/* ---------------- 批量审核（D2）：勾选 + 循环调 batchCheck 直到 remaining=0 ---------------- */
+/**
+ * 服务端单请求最多处理 CHUNK=8 条（受 D1 语句预算约束），前端按 8 条一片循环推进；
+ * 成功/失败逐片累加。批量**不支持** -2 真删（需逐条 purge 级联，见回收站 CHUNK=2 说明）。
+ */
+function useBatchAudit(act: 0 | 1 | 2, listKey: readonly unknown[]) {
+  const t = useAdminT();
+  const qc = useQueryClient();
+  const [selected, setSelected] = useState<number[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [flash, setFlash] = useState<Flash | null>(null);
+
+  const toggle = (id: number) => setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
+  const toggleAll = (ids: number[]) =>
+    setSelected((s) => {
+      const all = ids.length > 0 && ids.every((x) => s.includes(x));
+      return all ? s.filter((x) => !ids.includes(x)) : Array.from(new Set([...s, ...ids]));
+    });
+
+  const run = async (opt: 1 | -1, confirmText: string) => {
+    if (!selected.length) {
+      setFlash({ tone: 'warn', text: t('no_data_to_process') });
+      return;
+    }
+    if (!window.confirm(confirmText)) return;
+    setBusy(true);
+    setFlash(null);
+    let success = 0;
+    let failed = 0;
+    try {
+      let pending = [...selected];
+      let guard = 0;
+      while (pending.length && guard < 1000) {
+        guard++;
+        const chunk = pending.slice(0, 8);
+        const r = await batchCheck({ act, ids: chunk, opt });
+        success += r.success;
+        failed += r.failed;
+        pending = pending.slice(8);
+        if (!r.remaining && pending.length === 0) break;
+      }
+      for (const key of [listKey]) await qc.invalidateQueries({ queryKey: key });
+      setFlash({ tone: 'ok', text: t('check_batch_done', '批量审核完成！（成功 {success}，失败 {failed}）', { success, failed }) });
+      setSelected([]);
+    } catch (e) {
+      setFlash({ tone: 'warn', text: apiErrorMessage(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return { selected, busy, flash, toggle, toggleAll, run };
+}
+
+/** 批量操作工具条：已选计数 + 批量通过/驳回（全选在表头首列 checkbox） */
+function BatchBar({
+  count,
+  busy,
+  onPass,
+  onReject,
+  passText,
+  rejectText,
+}: {
+  count: number;
+  busy: boolean;
+  onPass: () => void;
+  onReject: () => void;
+  passText: string;
+  rejectText: string;
+}) {
+  const t = useAdminT();
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-b border-line-soft px-[1.25rem] py-2.5">
+      <span className="text-sm text-muted">{t('check_batch_selected', '已选 {count} 项', { count })}</span>
+      <span className="flex-1" />
+      <Button size="sm" variant="default" disabled={busy || count === 0} onClick={onPass}>
+        {passText}
+      </Button>
+      <Button size="sm" variant="default" disabled={busy || count === 0} onClick={onReject}>
+        {rejectText}
+      </Button>
+    </div>
+  );
+}
+
 /** 三枚审核按钮（通过/拒绝/删除，同三条队列） */
 function AuditButtons({ busy, onPick }: { busy: boolean; onPick: (opt: number) => void }) {
   const t = useAdminT();
@@ -114,6 +200,7 @@ function ThreadQueue({ ok }: { ok: 0 | -1 }) {
   const page = usePage();
   const path = ok === 0 ? '/admin/check' : '/admin/check/unapproved-threads';
   const listKey = ['admin', 'check', 'threads', ok] as const;
+  const batch = useBatchAudit(0, listKey);
   const q = useQuery({
     queryKey: [...listKey, page],
     queryFn: () => getCheckThreads({ ok, page, size: PAGE_SIZE }),
@@ -124,11 +211,30 @@ function ThreadQueue({ ok }: { ok: 0 | -1 }) {
   return (
     <div className="space-y-3">
       {flash && <Alert tone={flash.tone}>{flash.text}</Alert>}
+      {batch.flash && <Alert tone={batch.flash.tone}>{batch.flash.text}</Alert>}
       {q.isError && <ErrorState error={q.error} />}
       <Card title={ok === 0 ? t('tt_check_nav_thread', '批量审核主题') : t('tt_check_nav_uthread', '管理未通过主题')} noPadding>
-        <Table head={[t('thread', '主题'), t('author', '作者'), t('check_post_time', '发表时间'), 'tid', t('operation', '操作')]} minWidth="min-w-[760px]">
+        <BatchBar
+          count={batch.selected.length}
+          busy={batch.busy}
+          passText={t('check_batch_pass', '批量通过')}
+          rejectText={t('check_batch_reject', '批量驳回')}
+          onPass={() => void batch.run(1, t('check_batch_confirm_thread', '是否要批量审核选中的 {count} 个主题呢？', { count: batch.selected.length }))}
+          onReject={() => void batch.run(-1, t('check_batch_confirm_thread', '是否要批量审核选中的 {count} 个主题呢？', { count: batch.selected.length }))}
+        />
+        <Table head={[
+          <input key="sel" type="checkbox" checked={rows.length > 0 && rows.every((r) => batch.selected.includes(r.tid))} disabled={batch.busy} onChange={() => batch.toggleAll(rows.map((r) => r.tid))} className="align-middle" />,
+          t('thread', '主题'),
+          t('author', '作者'),
+          t('check_post_time', '发表时间'),
+          'tid',
+          t('operation', '操作'),
+        ]} minWidth="min-w-[760px]">
           {rows.map((r) => (
             <tr key={r.tid}>
+              <td>
+                <input type="checkbox" checked={batch.selected.includes(r.tid)} disabled={batch.busy} onChange={() => batch.toggle(r.tid)} className="align-middle" />
+              </td>
               <td>
                 {/* 主题列开新窗口 */}
                 <a className="text-brand hover:underline" href={`/thread/${r.tid}`} target="_blank" rel="noreferrer">
@@ -163,6 +269,7 @@ function PostQueue({ ok }: { ok: 0 | -1 }) {
   const page = usePage();
   const path = ok === 0 ? '/admin/check/posts' : '/admin/check/unapproved-posts';
   const listKey = ['admin', 'check', 'posts', ok] as const;
+  const batch = useBatchAudit(1, listKey);
   const q = useQuery({
     queryKey: [...listKey, page],
     queryFn: () => getCheckPosts({ ok, page, size: PAGE_SIZE }),
@@ -173,11 +280,31 @@ function PostQueue({ ok }: { ok: 0 | -1 }) {
   return (
     <div className="space-y-3">
       {flash && <Alert tone={flash.tone}>{flash.text}</Alert>}
+      {batch.flash && <Alert tone={batch.flash.tone}>{batch.flash.text}</Alert>}
       {q.isError && <ErrorState error={q.error} />}
       <Card title={ok === 0 ? t('tt_check_nav_post', '批量审核回帖') : t('tt_check_nav_upost', '管理未通过回帖')} noPadding>
-        <Table head={[t('thread', '主题'), t('author', '作者'), t('check_post_time', '发表时间'), 'pid', t('message', '内容'), t('operation', '操作')]} minWidth="min-w-[960px]">
+        <BatchBar
+          count={batch.selected.length}
+          busy={batch.busy}
+          passText={t('check_batch_pass', '批量通过')}
+          rejectText={t('check_batch_reject', '批量驳回')}
+          onPass={() => void batch.run(1, t('check_batch_confirm_reply', '是否要批量审核选中的 {count} 个回帖呢？', { count: batch.selected.length }))}
+          onReject={() => void batch.run(-1, t('check_batch_confirm_reply', '是否要批量审核选中的 {count} 个回帖呢？', { count: batch.selected.length }))}
+        />
+        <Table head={[
+          <input key="sel" type="checkbox" checked={rows.length > 0 && rows.every((r) => batch.selected.includes(r.pid))} disabled={batch.busy} onChange={() => batch.toggleAll(rows.map((r) => r.pid))} className="align-middle" />,
+          t('thread', '主题'),
+          t('author', '作者'),
+          t('check_post_time', '发表时间'),
+          'pid',
+          t('message', '内容'),
+          t('operation', '操作'),
+        ]} minWidth="min-w-[960px]">
           {rows.map((r) => (
             <tr key={r.pid}>
+              <td>
+                <input type="checkbox" checked={batch.selected.includes(r.pid)} disabled={batch.busy} onChange={() => batch.toggle(r.pid)} className="align-middle" />
+              </td>
               <td>
                 <a className="text-brand hover:underline" href={`/thread/${r.tid}`} target="_blank" rel="noreferrer">
                   {r.subject ?? t('check_subject_fallback', '主题 {tid}', { tid: r.tid })}
@@ -213,6 +340,7 @@ function UserQueue({ ok }: { ok: 0 | -1 }) {
   const page = usePage();
   const path = ok === 0 ? '/admin/check/users' : '/admin/check/unapproved-users';
   const listKey = ['admin', 'check', 'users', ok] as const;
+  const batch = useBatchAudit(2, listKey);
   const q = useQuery({
     queryKey: [...listKey, page],
     queryFn: () => getCheckUsers({ ok, page, size: PAGE_SIZE }),
@@ -223,11 +351,31 @@ function UserQueue({ ok }: { ok: 0 | -1 }) {
   return (
     <div className="space-y-3">
       {flash && <Alert tone={flash.tone}>{flash.text}</Alert>}
+      {batch.flash && <Alert tone={batch.flash.tone}>{batch.flash.text}</Alert>}
       {q.isError && <ErrorState error={q.error} />}
       <Card title={ok === 0 ? t('tt_check_nav_user', '批量审核用户') : t('tt_check_nav_uuser', '管理未通过用户')} noPadding>
-        <Table head={['uid', t('username', '用户名'), t('check_register_time', '注册时间'), t('check_email_addr', 'email地址'), t('check_ip_addr', 'IP地址'), t('operation', '操作')]} minWidth="min-w-[860px]">
+        <BatchBar
+          count={batch.selected.length}
+          busy={batch.busy}
+          passText={t('check_batch_pass', '批量通过')}
+          rejectText={t('check_batch_reject', '批量驳回')}
+          onPass={() => void batch.run(1, t('check_batch_confirm_user', '是否要批量审核选中的 {count} 个用户呢？', { count: batch.selected.length }))}
+          onReject={() => void batch.run(-1, t('check_batch_confirm_user', '是否要批量审核选中的 {count} 个用户呢？', { count: batch.selected.length }))}
+        />
+        <Table head={[
+          <input key="sel" type="checkbox" checked={rows.length > 0 && rows.every((r) => batch.selected.includes(r.uid))} disabled={batch.busy} onChange={() => batch.toggleAll(rows.map((r) => r.uid))} className="align-middle" />,
+          'uid',
+          t('username', '用户名'),
+          t('check_register_time', '注册时间'),
+          t('check_email_addr', 'email地址'),
+          t('check_ip_addr', 'IP地址'),
+          t('operation', '操作'),
+        ]} minWidth="min-w-[860px]">
           {rows.map((r) => (
             <tr key={r.uid}>
+              <td>
+                <input type="checkbox" checked={batch.selected.includes(r.uid)} disabled={batch.busy} onChange={() => batch.toggle(r.uid)} className="align-middle" />
+              </td>
               <td className="tabular-nums">{r.uid}</td>
               <td>{r.username}</td>
               <td className="whitespace-nowrap">{fmtDate(r.create_date)}</td>

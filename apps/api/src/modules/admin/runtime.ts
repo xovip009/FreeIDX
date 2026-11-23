@@ -60,10 +60,100 @@ export function adminRuntimeRoutes(): Hono<ReadEnv> {
     return ok(c, 'ok', { data: { total, page, size, totalPage: totalPageOf(total, size), list: list.results } });
   });
 
+  /* AI 调用审计看板（A1）：分页 + 汇总统计 + 按 provider 分组。
+   * bbs_ai_audit 每次 /ai/chat 落一条（低频，日配额 20），后台低频查询，聚合走 3 条 SQL 足够。 */
+  app.get('/api/admin/ai/audit', async (c) => {
+    const { db } = core(c);
+    const t = now();
+    const uid = intParam(c.req.query('uid'));
+    const provider = (c.req.query('provider') ?? '').trim();
+    const action = (c.req.query('action') ?? '').trim();
+    const page = Math.max(1, intParam(c.req.query('page'), 1));
+    const size = Math.min(100, Math.max(1, intParam(c.req.query('size'), 20)));
+
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (uid > 0) {
+      where.push('uid = ?');
+      params.push(uid);
+    }
+    if (provider) {
+      where.push('provider = ?');
+      params.push(provider);
+    }
+    if (action) {
+      where.push('action = ?');
+      params.push(action);
+    }
+    const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+
+    const cnt = await db.prepare<{ c: number }>(`SELECT COUNT(*) AS c FROM bbs_ai_audit${whereSql}`).bind(...params).first<{ c: number }>();
+    const total = Number(cnt?.c ?? 0);
+    const list = await db
+      .prepare<Record<string, unknown>>(
+        `SELECT id,uid,provider,model,action,stream,ok,prompt_tokens,completion_tokens,total_tokens,cost,ms,error,create_date FROM bbs_ai_audit${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`,
+      )
+      .bind(...params, size, (page - 1) * size)
+      .all();
+
+    // 聚合口径：调用数 / 成功数 / 失败率 / 总 token / 总成本 / 平均耗时
+    const agg = async (sqlWhere: string, aggParams: (string | number)[]) => {
+      const r = await db
+        .prepare<{ c: number; okc: number; tok: number; cost: number; ms: number }>(
+          `SELECT COUNT(*) AS c, COALESCE(SUM(ok),0) AS okc, COALESCE(SUM(total_tokens),0) AS tok, COALESCE(SUM(cost),0) AS cost, COALESCE(AVG(ms),0) AS ms FROM bbs_ai_audit${sqlWhere}`,
+        )
+        .bind(...aggParams)
+        .first<{ c: number; okc: number; tok: number; cost: number; ms: number }>();
+      const c0 = Number(r?.c ?? 0);
+      const okc = Number(r?.okc ?? 0);
+      return {
+        calls: c0,
+        okCalls: okc,
+        failRate: c0 ? Number((((c0 - okc) / c0) * 100).toFixed(1)) : 0,
+        totalTokens: Number(r?.tok ?? 0),
+        totalCost: Number(r?.cost ?? 0),
+        avgMs: Number((r?.ms ?? 0).toFixed(1)),
+      };
+    };
+
+    // 今日口径：UTC 日界（与 auth 验证码日上限同源）
+    const [stats, today, byProvider] = await Promise.all([
+      agg(whereSql, params),
+      agg(where.length ? ` WHERE create_date >= ? AND ${where.join(' AND ')}` : ' WHERE create_date >= ?', [dayStartOf(t), ...params]),
+      db
+        .prepare<{ provider: string; c: number; okc: number; tok: number; cost: number; ms: number }>(
+          `SELECT provider, COUNT(*) AS c, COALESCE(SUM(ok),0) AS okc, COALESCE(SUM(total_tokens),0) AS tok, COALESCE(SUM(cost),0) AS cost, COALESCE(AVG(ms),0) AS ms FROM bbs_ai_audit${whereSql} GROUP BY provider ORDER BY c DESC`,
+        )
+        .bind(...params)
+        .all(),
+    ]);
+
+    return ok(c, 'ok', {
+      data: {
+        total,
+        page,
+        size,
+        totalPage: totalPageOf(total, size),
+        list: list.results,
+        stats,
+        today,
+        byProvider: byProvider.results.map((r) => ({
+          provider: String(r.provider),
+          calls: Number(r.c),
+          okCalls: Number(r.okc),
+          failRate: Number(r.c) ? Number((((Number(r.c) - Number(r.okc)) / Number(r.c)) * 100).toFixed(1)) : 0,
+          totalTokens: Number(r.tok),
+          totalCost: Number(r.cost),
+          avgMs: Number((r.ms ?? 0).toFixed(1)),
+        })),
+      },
+    });
+  });
+
   app.get('/api/admin/runtime', async (c) => {
     const { db, cache } = core(c);
     const t = now();
-    const [totals, today, online, runtimeCache, panel, gidCounts, topUsers, grouplist] = await Promise.all([
+    const [totals, today, online, runtimeCache, panel, gidCounts, topUsers, grouplist, pending, ops] = await Promise.all([
       db
         .prepare<{ users: number | null; threads: number | null; posts: number | null }>(
           'SELECT (SELECT COUNT(*) FROM bbs_user) AS users, (SELECT COUNT(*) FROM bbs_thread) AS threads, (SELECT COUNT(*) FROM bbs_post) AS posts',
@@ -98,6 +188,19 @@ export function adminRuntimeRoutes(): Hono<ReadEnv> {
         .all(),
       // 组名/组序复用 grouplist 读穿缓存（L1，命中零 D1）——不再另发一次 bbs_group 查询
       loadGrouplist(cache, db),
+      // A2 仪表盘运营指标：待审核三队列（ok=0，一条标量聚合，复用审核口径）
+      db
+        .prepare<{ threads: number | null; posts: number | null; users: number | null }>(
+          'SELECT (SELECT COUNT(*) FROM bbs_thread WHERE ok = 0) AS threads, (SELECT COUNT(*) FROM bbs_post WHERE ok = 0 AND isfirst = 0) AS posts, (SELECT COUNT(*) FROM bbs_user WHERE ok = 0) AS users',
+        )
+        .first<{ threads: number | null; posts: number | null; users: number | null }>(),
+      // A2 仪表盘运营指标：今日慢查询 + 今日 AI 调用（各一列，今日口径同 UTC 日界）
+      db
+        .prepare<{ slow: number | null; ai: number | null }>(
+          'SELECT (SELECT COUNT(*) FROM bbs_slow_query WHERE create_date >= ?) AS slow, (SELECT COUNT(*) FROM bbs_ai_audit WHERE create_date >= ?) AS ai',
+        )
+        .bind(dayStartOf(t), dayStartOf(t))
+        .first<{ slow: number | null; ai: number | null }>(),
     ]);
     const stats = db.stats;
 
@@ -136,6 +239,16 @@ export function adminRuntimeRoutes(): Hono<ReadEnv> {
           posts: Number(today?.todayposts ?? 0),
           users: Number(panel?.todayusers ?? 0),
         },
+        // A2 运营指标：待审核三队列 + 今日慢查询/AI 调用（低频后台低频查询，3 条 SQL 内）
+        pending: {
+          threads: Number(pending?.threads ?? 0),
+          posts: Number(pending?.posts ?? 0),
+          users: Number(pending?.users ?? 0),
+        },
+        ops: {
+          slowToday: Number(ops?.slow ?? 0),
+          aiToday: Number(ops?.ai ?? 0),
+        },
         online: Number(online?.c ?? 0),
         online_window: ONLINE_WINDOW,
         runtime_cache: runtimeCache ?? {},
@@ -169,6 +282,54 @@ export function adminRuntimeRoutes(): Hono<ReadEnv> {
       await cache.del(key);
     }
     return ok(c, t('admin.cacheCleared'), { data: { cleared: Code.OK } });
+  });
+
+  /* 慢查询监控（C3）：D1 查询超阈值落 bbs_slow_query，后台面板分页 + 汇总 + 清空。
+   * 列表/聚合同 ai/audit 口径（后台低频查询，3 条 SQL 足够）。 */
+  app.get('/api/admin/slow-queries', async (c) => {
+    const { db } = core(c);
+    const t = now();
+    const page = Math.max(1, intParam(c.req.query('page'), 1));
+    const size = Math.min(100, Math.max(1, intParam(c.req.query('size'), 20)));
+
+    const [cnt, stats, today, list] = await Promise.all([
+      db.prepare<{ c: number }>('SELECT COUNT(*) AS c FROM bbs_slow_query').first<{ c: number }>(),
+      db
+        .prepare<{ maxMs: number | null; avgMs: number | null }>('SELECT MAX(ms) AS maxMs, AVG(ms) AS avgMs FROM bbs_slow_query')
+        .first<{ maxMs: number | null; avgMs: number | null }>(),
+      db
+        .prepare<{ c: number }>('SELECT COUNT(*) AS c FROM bbs_slow_query WHERE create_date >= ?')
+        .bind(dayStartOf(t))
+        .first<{ c: number }>(),
+      db
+        .prepare<Record<string, unknown>>(
+          'SELECT id, ms, sql, path, create_date FROM bbs_slow_query ORDER BY id DESC LIMIT ? OFFSET ?',
+        )
+        .bind(size, (page - 1) * size)
+        .all(),
+    ]);
+
+    const total = Number(cnt?.c ?? 0);
+    return ok(c, 'ok', {
+      data: {
+        total,
+        page,
+        size,
+        totalPage: totalPageOf(total, size),
+        list: list.results,
+        stats: {
+          maxMs: Number(stats?.maxMs ?? 0),
+          avgMs: Number((stats?.avgMs ?? 0).toFixed(1)),
+          today: Number(today?.c ?? 0),
+        },
+      },
+    });
+  });
+
+  app.delete('/api/admin/slow-queries', async (c) => {
+    const { db } = core(c);
+    await db.prepare('DELETE FROM bbs_slow_query').run();
+    return ok(c, 'ok', { data: { cleared: Code.OK } });
   });
 
   return app;

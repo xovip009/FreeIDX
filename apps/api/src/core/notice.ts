@@ -10,12 +10,14 @@ import type { ApiKey } from '@freeidx/shared';
 import type { D1b, Stmt } from './db';
 import { t0, type ApiT } from './i18n';
 
-export const NoticeType = { ALL: 0, COMMENT: 2, SYSTEM: 3, PM: 7, OTHER: 99 } as const;
+export const NoticeType = { ALL: 0, AT: 1, COMMENT: 2, SYSTEM: 3, LIKE: 5, PM: 7, OTHER: 99 } as const;
 
 /** 类型名：按站点语言取词 */
 export function noticeTypeName(t: ApiT, type: number): string {
+  if (Number(type) === NoticeType.AT) return t('notice.typeAt');
   if (Number(type) === NoticeType.COMMENT) return t('notice.typeComment');
   if (Number(type) === NoticeType.SYSTEM) return t('notice.typeSystem');
+  if (Number(type) === NoticeType.LIKE) return t('notice.typeLike');
   if (Number(type) === NoticeType.PM) return t('notice.typePm');
   return t('notice.typeOther');
 }
@@ -102,6 +104,34 @@ export function noticeQuoteHtml(
     `<div class="quote-comment">${noticeSubstr(quoteMessage, 40)}</div>` +
     `<div class="reply-comment"><a href="${threadHref(tid)}#${pid}">${noticeSubstr(replyMessage, 40)}</a></div>`
   );
+}
+
+/** @我通知（AT 分支）：{用户} 在 {topic} 中提到了你 + 回复摘要 */
+export function noticeAtHtml(
+  tid: number,
+  subject: string,
+  pid: number,
+  fromUid: number,
+  fromUsername: string,
+  message: string,
+  t: ApiT = t0,
+): string {
+  const sub = noticeSubstr(subject, 20);
+  const brief = noticeSubstr(message, 40);
+  const topic = `<a href="${threadHref(tid)}">${t('notice.topicWrap', { subject: sub })}</a>`;
+  const user = `<a class="handle" href="/user/${fromUid}">${escapeHtml(fromUsername)}</a>`;
+  return (
+    `<div class="comment-info">${user}${t('notice.atTemplate', { topic })}</div>` +
+    `<div class="single-comment"><a href="${threadHref(tid)}#${pid}">${brief}</a></div>`
+  );
+}
+
+/** 点赞通知（LIKE 分支）：{用户} 赞了你的 {topic} */
+export function noticeLikeHtml(tid: number, subject: string, fromUid: number, fromUsername: string, t: ApiT = t0): string {
+  const sub = noticeSubstr(subject, 20);
+  const topic = `<a href="${threadHref(tid)}">${t('notice.topicWrap', { subject: sub })}</a>`;
+  const user = `<a class="handle" href="/user/${fromUid}">${escapeHtml(fromUsername)}</a>`;
+  return `<div class="comment-info">${user}${t('notice.likeTemplate', { topic })}</div>`;
 }
 
 /** 版务动作文案键（lang 键 notice.mod*） */

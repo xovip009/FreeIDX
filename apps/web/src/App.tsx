@@ -45,6 +45,9 @@ const OtherPage = lazyPage(() => import('./admin/pages/OtherPage'), 'OtherPage')
 const DbMaintenancePage = lazyPage(() => import('./admin/pages/DbMaintenancePage'), 'DbMaintenancePage');
 const R2MaintenancePage = lazyPage(() => import('./admin/pages/R2MaintenancePage'), 'R2MaintenancePage');
 const ModlogPage = lazyPage(() => import('./admin/pages/ModlogPage'), 'ModlogPage');
+const AiAuditPage = lazyPage(() => import('./admin/pages/AiAuditPage'), 'AiAuditPage');
+const SlowQueryPage = lazyPage(() => import('./admin/pages/SlowQueryPage'), 'SlowQueryPage');
+const ExportPage = lazyPage(() => import('./admin/pages/ExportPage'), 'ExportPage');
 const ExtensionPage = lazyPage(() => import('./admin/pages/ExtensionPage'), 'ExtensionPage');
 const ExtensionEditPage = lazyPage(() => import('./admin/pages/ExtensionEditPage'), 'ExtensionEditPage');
 const VipPlanPage = lazyPage(() => import('./admin/pages/VipPlanPage'), 'VipPlanPage');
@@ -99,6 +102,9 @@ function AdminRoutes() {
           <Route path="maintenance/db" element={<DbMaintenancePage />} />
           <Route path="maintenance/r2" element={<R2MaintenancePage />} />
           <Route path="modlogs" element={<ModlogPage />} />
+          <Route path="ai/audit" element={<AiAuditPage />} />
+          <Route path="slow-queries" element={<SlowQueryPage />} />
+          <Route path="export" element={<ExportPage />} />
           <Route path="extensions" element={<ExtensionPage />} />
           <Route path="extensions/:id" element={<ExtensionEditPage />} />
           {/* 支付管理三页（本项目新增，§15.4） */}

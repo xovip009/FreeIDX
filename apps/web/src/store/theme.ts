@@ -260,14 +260,14 @@ export function userBgImage(bgimg: string | undefined, cfg: LightConfig): string
   return `url(/theme-light/bgimg/bg-${n}.png), url(/theme-light/bg-0.webp)`;
 }
 
-type ThemeMode = 'auto' | 'day' | 'night';
+type ThemeMode = 'system' | 'auto' | 'day' | 'night';
 
 const MODE_KEY = 'light.theme';
 
 function readMode(): ThemeMode {
   try {
     const v = localStorage.getItem(MODE_KEY);
-    return v === 'day' || v === 'night' ? v : 'auto';
+    return v === 'system' || v === 'day' || v === 'night' ? v : 'auto';
   } catch {
     return 'auto';
   }
@@ -276,7 +276,7 @@ function readMode(): ThemeMode {
 interface ThemeState {
   mode: ThemeMode;
   setMode: (m: ThemeMode) => void;
-  /** 三态轮换（顺序：自动 → 日间 → 夜间） */
+  /** 四态轮换（顺序：跟随系统 → 按时段自动 → 日间 → 夜间） */
   cycle: () => void;
 }
 
@@ -291,8 +291,8 @@ export const useThemeMode = create<ThemeState>((set, get) => ({
     set({ mode: m });
   },
   cycle: () => {
-    const order: ThemeMode[] = ['auto', 'day', 'night'];
-    const next = order[(order.indexOf(get().mode) + 1) % order.length] ?? 'auto';
+    const order: ThemeMode[] = ['system', 'auto', 'day', 'night'];
+    const next = order[(order.indexOf(get().mode) + 1) % order.length] ?? 'system';
     get().setMode(next);
   },
 }));
@@ -304,20 +304,33 @@ function isNightHour(hour: number, from: number, to: number): boolean {
 
 /**
  * 应用暗色到 <html>：Layout 挂载一次。
- * 自动档每 60s 校验（跨时段自动切换），手动档即时生效。
+ *  - system：跟随系统 prefers-color-scheme，监听系统主题变化即时切换；
+ *  - auto：按时段每 60s 校验（跨时段自动切换）；
+ *  - day/night：手动档即时生效。
  */
 export function useApplyTheme(cfg: LightConfig) {
   const mode = useThemeMode((s) => s.mode);
   useEffect(() => {
     const root = document.documentElement;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const apply = () => {
       const night =
-        cfg.darkMode && (mode === 'night' || (mode === 'auto' && isNightHour(new Date().getHours(), cfg.darkTime1, cfg.darkTime2)));
+        cfg.darkMode &&
+        (mode === 'night' ||
+          (mode === 'system' && mq.matches) ||
+          (mode === 'auto' && isNightHour(new Date().getHours(), cfg.darkTime1, cfg.darkTime2)));
       root.classList.toggle('dark', night);
     };
     apply();
-    if (!cfg.darkMode || mode !== 'auto') return;
-    const timer = window.setInterval(apply, 60_000);
-    return () => window.clearInterval(timer);
+    if (!cfg.darkMode) return;
+    if (mode === 'system') {
+      mq.addEventListener('change', apply);
+      return () => mq.removeEventListener('change', apply);
+    }
+    if (mode === 'auto') {
+      const timer = window.setInterval(apply, 60_000);
+      return () => window.clearInterval(timer);
+    }
+    return undefined;
   }, [cfg.darkMode, cfg.darkTime1, cfg.darkTime2, mode]);
 }

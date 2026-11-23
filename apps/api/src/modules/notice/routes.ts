@@ -42,7 +42,11 @@ async function listNotices(c: Ctx): Promise<Response> {
   const db = c.get('db');
   const uid = await requireUid(c);
   let type = intParam(c.req.query('type'));
-  if (![NoticeType.ALL, NoticeType.COMMENT, NoticeType.SYSTEM, NoticeType.OTHER].includes(type as 0 | 2 | 3 | 99)) {
+  if (
+    ![NoticeType.ALL, NoticeType.AT, NoticeType.COMMENT, NoticeType.SYSTEM, NoticeType.LIKE, NoticeType.OTHER].includes(
+      type as 0 | 1 | 2 | 3 | 5 | 99,
+    )
+  ) {
     type = NoticeType.ALL;
   }
   const size = PageSize.NOTICE_LIST;

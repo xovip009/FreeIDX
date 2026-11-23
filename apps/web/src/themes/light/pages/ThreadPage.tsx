@@ -6,11 +6,14 @@ import { ApiError, apiGet, checkAudit, createReply, deletePost, fetchPostReplies
 import { apiErrorMessage } from '../../../lib/errors';
 import { idParam, posInt } from '../../../lib/params';
 import { AttachRows } from '../../../components/AttachRows';
+import { AiArticleSummary } from '../../../components/AiArticleSummary';
 import { Avatar } from '../../../components/Avatar';
 import type { ComposerSubmit, QuotedSummary } from '../../../components/Composer';
 import { LazyComposer, preloadComposer } from '../../../components/ComposerAsync';
 import { Icon } from '../../../components/icons';
 import { InsertCode, useInsertCodes } from '../../../components/InsertCode';
+import { Lightbox } from '../../../components/Lightbox';
+import { clearReplyDraft, readReplyDraft, writeReplyDraft } from '../../../lib/reply-draft';
 import { Pagination } from '../../../components/Pagination';
 import { PmButton } from '../../../components/PmButton';
 import { PostCard } from '../../../components/PostCard';
@@ -20,6 +23,7 @@ import { ThreadToc } from '../../../components/ThreadToc';
 import { VBadge } from '../../../components/VBadge';
 import { NotFoundPage } from './NotFoundPage';
 import { Turnstile, turnstileDisabled } from '../../../components/Turnstile';
+import { VirtualList } from '../../../components/VirtualList';
 import { Alert, Breadcrumb, Button, Card, Modal, TagBadge, cx, inputCls } from '../../../components/ui';
 import { useReadUnread } from '../../../hooks/useReadUnread';
 import { LG_UP, useMediaQuery } from '../../../hooks/useMediaQuery';
@@ -183,6 +187,9 @@ function PrevNextCards({ prev, next }: { prev: { tid: number; subject: string } 
 export function ThreadPage() {
   const t = useT();
   const gn = useGroupName();
+  const ext = useAuth((s) => s.ext);
+  const aiEnabled = ext?.['aiEnabled'] === true;
+  const aiProvider = aiEnabled ? String(ext?.['aiDefaultProvider'] ?? 'tongyi') : null;
   /* 版块名多语言（0027）：面包屑/版务弹窗的版块下拉按当前界面语言取词 */
   const fname = useForumName();
   const light = useLight();
@@ -200,11 +207,39 @@ export function ThreadPage() {
   const [advanced, setAdvanced] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [quick, setQuick] = useState('');
+  /* D1 回帖草稿：高级回复正文（TipTap HTML）+ 恢复提示时间 */
+  const [advHtml, setAdvHtml] = useState('');
+  const [draftAt, setDraftAt] = useState(0);
   const [quickTs, setQuickTs] = useState('');
   const [quickNonce, setQuickNonce] = useState(0);
   const [quickErr, setQuickErr] = useState('');
   const { markRead } = useReadUnread();
   const me = useAuth((s) => s.me);
+
+  /* D1 回帖草稿：首次进入（me+tid 就绪）按主题恢复一次；之后编辑自动暂存（防抖 800ms）、成功清除。
+   * 按 tid 分键：切主题各自恢复，不互相覆盖。 */
+  const restoredTidRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!me || !tid || restoredTidRef.current === tid) return;
+    restoredTidRef.current = tid;
+    const d = readReplyDraft(me.uid, tid);
+    if (d) {
+      setQuick(d.quick);
+      setQuoted(d.quoted);
+      setAdvanced(d.advanced);
+      setAdvHtml(d.html);
+      setDraftAt(d.savedAt);
+    }
+  }, [me, tid]);
+  useEffect(() => {
+    if (!me || !tid) return;
+    const timer = window.setTimeout(() => {
+      writeReplyDraft(me.uid, tid, { quick, quoted, advanced, html: advHtml });
+      setDraftAt(Date.now());
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [me, tid, quick, quoted, advanced, advHtml]);
+
   /* 快速回复下拉（[默认语, ...# 分隔备选语]，首项 value=0 选中不动作）。
    * 仅在登录态拉取（性能项）：回复框本身只对登录用户渲染，游客下载这份配置纯属浪费一个请求。 */
   const quickReplyMsg = useQuery({
@@ -266,6 +301,19 @@ export function ThreadPage() {
   });
   /* 楼层「查看所有回复」弹层（show_all_reply）：按下入口楼层 pid 拉取其全部直接回复 */
   const [repliesPid, setRepliesPid] = useState<number | null>(null);
+  /* 图片灯箱（B2）：点击帖子正文图片大图查看 */
+  const [lightbox, setLightbox] = useState<string | null>(null);
+  useEffect(() => {
+    const onClick = (e: globalThis.MouseEvent) => {
+      const img = (e.target as HTMLElement).closest?.('.post-body img');
+      if (!(img instanceof HTMLImageElement)) return;
+      if (!img.src) return;
+      e.preventDefault();
+      setLightbox(img.src);
+    };
+    document.addEventListener('click', onClick, true);
+    return () => document.removeEventListener('click', onClick, true);
+  }, []);
   const replies = useInfiniteQuery({
     queryKey: ['post-replies', repliesPid],
     queryFn: ({ pageParam }) => fetchPostReplies(repliesPid as number, pageParam),
@@ -514,6 +562,12 @@ export function ThreadPage() {
     },
     onSuccess: () => {
       setQuoted(null);
+      // D1 回帖草稿：提交成功即清空本地暂存，回到快捷回复默认态
+      if (me) clearReplyDraft(me.uid, tid);
+      setQuick('');
+      setAdvanced(false);
+      setAdvHtml('');
+      setDraftAt(0);
       // thread_reply_reload：整页刷新替代增量失效（失败回滚仍走 onError）
       if (light.threadReplyReload) window.location.reload();
     },
@@ -988,6 +1042,7 @@ export function ThreadPage() {
                       submitLabel={t('save')}
                       busy={edit.isPending}
                       allowSell={canSell && opSellOn}
+                      aiProvider={aiProvider}
                       onSubmit={(c) => {
                         const subject = opSubject.trim();
                         if (!subject) throw new Error(t('please_input_subject'));
@@ -1074,6 +1129,16 @@ export function ThreadPage() {
                         }),
                       }}
                     />
+                    {/* 文章 AI 摘要（aiEnabled 时露出；整帖摘要 #19：主贴 + 热门回复，结果可复制） */}
+                    {aiProvider && (
+                      <AiArticleSummary
+                        html={op.message ?? ''}
+                        provider={aiProvider}
+                        subject={th.subject}
+                        hotReplies={(hotPosts.data?.list ?? []).map((p) => ({ username: p.username, message: p.message ?? '' }))}
+                        initialSummary={th.summary ?? ''}
+                      />
+                    )}
                     {/* 标签行（idx_tag：样式取自 light 扩展定义表，可跳标签筛选） */}
                     {th.tags && (
                       <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -1151,7 +1216,10 @@ export function ThreadPage() {
                             quoted={quoted}
                             placeholder={t('content_placeholder')}
                             submitLabel={t('reply_btn')}
+                            aiProvider={aiProvider}
                             busy={reply.isPending}
+                            initialHtml={advHtml}
+                            onChange={(c) => setAdvHtml(c.html)}
                             onCancel={() => setAdvanced(false)}
                             onSubmit={(c) => reply.mutateAsync({ ...c, quotepid: quoted?.pid ?? 0 })}
                           />
@@ -1185,6 +1253,7 @@ export function ThreadPage() {
                           />
                           <Turnstile key={quickNonce} onToken={setQuickTs} />
                           {quickErr && <p className="mt-1 text-xs text-destructive">{quickErr}</p>}
+                          {draftAt > 0 && <p className="mt-1 text-xs text-lt-grey">{t('draft_restored')}</p>}
                           <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
                             <button
                               type="button"
@@ -1590,8 +1659,8 @@ export function ThreadPage() {
           {replies.isLoading && <p className="py-4 text-center text-sm text-lt-grey">{t('loading')}</p>}
           {replies.isError && <p className="py-4 text-center text-sm text-destructive">{(replies.error as Error).message}</p>}
           {replyHead && (
-            <div className="max-h-[60vh] overflow-y-auto">
-              {/* head：该楼层本身（#楼主） */}
+            <div>
+              {/* head：该楼层本身（#楼主，固定不随回复列表滚动） */}
               <div className="flex items-start gap-2.5 border-b border-zh-line pb-3">
                 <Link to={`/user/${replyHead.uid}`} aria-label={replyHead.username} onClick={() => setRepliesPid(null)} className="shrink-0">
                   {replyHead.avatar_auto ? (
@@ -1617,9 +1686,20 @@ export function ThreadPage() {
                 </div>
               </div>
               {replyItems.length ? (
-                <ul className="m-0 list-none p-0">
-                  {replyItems.map((x) => (
-                    <li key={x.pid} className="mt-3 flex items-start gap-2.5 border-b border-zh-line pb-3 last:border-b-0">
+                <VirtualList
+                  items={replyItems}
+                  itemKey={(x) => x.pid}
+                  containerClass="m-0 max-h-[50vh] list-none overflow-y-auto p-0"
+                  className="mt-3 flex items-start gap-2.5 border-b border-zh-line pb-3 last:border-b-0"
+                  estimate={120}
+                  threshold={20}
+                  onNearEnd={
+                    replies.hasNextPage && !replies.isFetchingNextPage
+                      ? () => void replies.fetchNextPage()
+                      : undefined
+                  }
+                  renderItem={(x) => (
+                    <>
                       <Link to={`/user/${x.uid}`} aria-label={x.username} onClick={() => setRepliesPid(null)} className="shrink-0">
                         {x.avatar_auto ? (
                           <img src={x.avatar_auto} alt={x.username} className="size-10 rounded-full object-cover" />
@@ -1644,9 +1724,9 @@ export function ThreadPage() {
                         </div>
                         <div className="post-body mt-1 break-words text-sm leading-[1.7]" dangerouslySetInnerHTML={{ __html: x.messageFmt }} />
                       </div>
-                    </li>
-                  ))}
-                </ul>
+                    </>
+                  )}
+                />
               ) : (
                 <p className="py-6 text-center text-sm text-lt-grey">{t('no_other_replies')}</p>
               )}
@@ -1667,6 +1747,7 @@ export function ThreadPage() {
           )}
         </Modal>
       )}
+      <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
     </>
   );
 }

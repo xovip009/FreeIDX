@@ -1,0 +1,33 @@
+# D1 备份产物（本地生成，不入库）
+backups/
+
+# 依赖
+node_modules/
+**/node_modules/
+
+# 构建产物 / 缓存
+dist/
+**/dist/
+**/.turbo/
+**/node_modules/.cache/
+
+# 本地门禁/测试运行日志
+*.log
+
+# 本地密钥与环境
+.env
+.env.*
+.dev.vars
+**/.dev.vars
+
+# 版本化部署包 + 打包工作区（不进仓库，走 release/ 本地交付）
+release/
+
+# 部署产物（本地 dry-run 打出的 worker bundle）
+apps/dist-worker/
+
+# WorkBuddy 项目工作区数据（记忆/任务，不入库）
+.workbuddy/
+
+# 本地临时校验/解压残留
+.tmp-*/

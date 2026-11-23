@@ -31,6 +31,8 @@ export function PostCard(props: {
   onDelete?: (post: PostItem) => Promise<unknown>;
   /** 现场审核（act=1 回帖）：opt 1=通过 -1=拒绝 -2=删除 */
   onAudit?: (pid: number, opt: number) => Promise<unknown>;
+  /** AI 辅助写作 provider（aiEnabled 时由父组件传入） */
+  aiProvider?: string | null;
   /** 楼层「查看所有回复」（show_all_reply）：存在即渲染入口按钮 */
   onShowReplies?: (pid: number) => void;
   /** 楼层点赞：存在即渲染点赞按钮（含计数） */
@@ -222,6 +224,7 @@ export function PostCard(props: {
               initialHtml={p.message ?? ''}
               submitLabel={t('save')}
               busy={busy}
+              aiProvider={props.aiProvider ?? null}
               onSubmit={(c) => void saveEdit(c)}
               onCancel={() => setEditing(false)}
             />

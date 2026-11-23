@@ -219,5 +219,72 @@ export function adminCheckRoutes(): Hono<ReadEnv> {
     return ok(c, t('admin.truncated'), { data: { count, next: rows.results.length > CHUNK } });
   });
 
+  // ---------------- 批量审核（D2）：待审队列通过/驳回 ----------------
+  // 批量只支持通过(1)/驳回(-1)（不含 -2 真删：真删需逐条 purge 级联，见 truncate 的 CHUNK 说明）。
+  // D1 单 invocation 硬上限 50 条语句：act=1 回帖单条约 4 条查询，CHUNK=8 → ~37 条 + 前置（runlevel/setting）≈40，
+  // 恰在 CI 断言(40)内；取 CHUNK=8 是预算安全上界。超出部分返回 remaining，前端循环续调。
+  app.post('/api/admin/check/batch', async (c) => {
+    const t = c.get('t');
+    const { db, cache } = core(c);
+    const b = await readJson<{ act: number; ids: number[]; opt: number }>(c);
+    const act = Number(b.act);
+    const opt = Number(b.opt);
+    const all = (Array.isArray(b.ids) ? b.ids : []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (![0, 1, 2].includes(act) || ![1, -1].includes(opt) || all.length === 0) {
+      throw new AppError(Code.VALIDATION_ERROR, t('common.paramError'));
+    }
+    const CHUNK = 8;
+    const ids = all.slice(0, CHUNK);
+    let success = 0;
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        if (act === 0) {
+          // 主题：check_set_thread_check（topic 与首帖同步置位）
+          await db.batch([
+            db.prepare('UPDATE bbs_thread SET ok = ? WHERE tid = ?').bind(opt, id) as unknown as Stmt,
+            db.prepare('UPDATE bbs_post SET ok = ? WHERE tid = ? AND isfirst = 1').bind(opt, id) as unknown as Stmt,
+          ]);
+        } else if (act === 1) {
+          // 回帖：check_set_post_check（仅 isfirst=0；ok≠1 守卫幂等，重复通过不重复计数）
+          const p = await db
+            .prepare<{ tid: number; uid: number; ok: number; create_date: number }>(
+              'SELECT tid,uid,ok,create_date FROM bbs_post WHERE pid = ? AND isfirst = 0',
+            )
+            .bind(id)
+            .first<{ tid: number; uid: number; ok: number; create_date: number }>();
+          if (!p) {
+            failed++;
+            continue;
+          }
+          const stmts: Stmt[] = [db.prepare('UPDATE bbs_post SET ok = ? WHERE pid = ? AND isfirst = 0').bind(opt, id) as unknown as Stmt];
+          if (opt === 1 && Number(p.ok) !== 1) {
+            stmts.push(
+              db.prepare('UPDATE bbs_thread SET posts = posts + 1 WHERE tid = ?').bind(p.tid) as unknown as Stmt,
+              db.prepare('UPDATE bbs_thread SET lastpid = ?, lastuid = ?, last_date = ?, lastusername = (SELECT username FROM bbs_user WHERE uid = ?) WHERE tid = ? AND lastpid < ?')
+                .bind(id, p.uid, p.create_date, p.uid, p.tid, id) as unknown as Stmt,
+            );
+          } else if (opt !== 1 && Number(p.ok) === 1) {
+            stmts.push(db.prepare('UPDATE bbs_thread SET posts = MAX(0, posts - 1) WHERE tid = ?').bind(p.tid) as unknown as Stmt);
+          }
+          await db.batch(stmts);
+        } else {
+          // 用户：check_set_user_check（管理组 gid<6 不改审核态，与单条同口径）
+          const target = await db.prepare<{ gid: number }>('SELECT gid FROM bbs_user WHERE uid = ?').bind(id).first<{ gid: number }>();
+          if (target && Number(target.gid) < 6) {
+            failed++;
+            continue;
+          }
+          await db.prepare('UPDATE bbs_user SET ok = ? WHERE uid = ?').bind(opt, id).run();
+          await cache.del(`user:${id}`);
+        }
+        success++;
+      } catch {
+        failed++;
+      }
+    }
+    return ok(c, 'ok', { data: { success, failed, remaining: all.length - ids.length } });
+  });
+
   return app;
 }

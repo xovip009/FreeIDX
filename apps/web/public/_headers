@@ -4,6 +4,21 @@
 # 注意：/fonts/* 未带内容 hash，替换字体时必须同步改文件名（见 globals.css 的 @font-face），
 # 否则 immutable 会让老访客永远用旧字体。
 
+# B1 静态资产兜底：assets 层直接应答的文件加 MIME 嗅探防护 + 引用策略
+# （HTML 壳页走 Worker（run_worker_first），由 api 侧 middleware/security.ts 统一注入，此处不重复）
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+# A1 PWA：service worker 必须 no-cache（允许及时更新），manifest 短缓存（内容变更随版本）
+/sw.js
+  Cache-Control: no-cache, no-store, must-revalidate
+  Content-Type: application/javascript
+
+/manifest.webmanifest
+  Cache-Control: public, max-age=3600
+  Content-Type: application/manifest+json
+
 /fonts/*
   Cache-Control: public, max-age=31536000, immutable
 

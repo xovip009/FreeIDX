@@ -36,6 +36,7 @@ import { loadForumlist, loadGrouplist, loadSetting, loadViewer, makeAccessCtx } 
 import { canSeeUnapproved, hasSeeCheck } from '../../core/check';
 import { loadExtConfig } from '../../core/ext-store';
 import { isEnabled, loadExtensionsState } from '../../core/extensions/registry';
+import { NoticeType, noticeLikeHtml, noticeSend } from '../../core/notice';
 import { IDX_EXT_ID, IDX_MANIFEST } from '../../extensions/legacy-extensions';
 import { core, highlight, intParam, orderCol, totalPageOf, avatarAutoOf, redactPaidBlocks, type ReadEnv } from '../shared';
 
@@ -1034,9 +1035,9 @@ export function threadRoutes(): Hono<ReadEnv> {
     const [forumlist, grouplist] = await Promise.all([loadForumlist(cache, db), loadGrouplist(cache, db)]);
     const ctx = makeAccessCtx(viewer, forumlist, grouplist);
     const th = await db
-      .prepare<{ fid: number; ok: number; uid: number }>(`SELECT fid,ok,uid FROM ${T} WHERE tid = ?`)
+      .prepare<{ fid: number; ok: number; uid: number; subject: string }>(`SELECT fid,ok,uid,subject FROM ${T} WHERE tid = ?`)
       .bind(tid)
-      .first<{ fid: number; ok: number; uid: number }>();
+      .first<{ fid: number; ok: number; uid: number; subject: string }>();
     if (!th) throw new AppError(Code.NOT_FOUND, t('common.threadNotFoundOrDeleted'));
     if (!forumAccessUser(ctx, Number(th.fid), 'allowread')) throw new AppError(Code.NO_PERMISSION, t('common.groupPermDenied'));
     const seeCheck = hasSeeCheck(grouplist[viewer.gid]);
@@ -1052,6 +1053,16 @@ export function threadRoutes(): Hono<ReadEnv> {
     } else {
       try {
         await db.prepare('INSERT INTO bbs_like (uid, tid, create_date) VALUES (?, ?, ?)').bind(viewer.uid, tid, now()).run();
+        /* B3 点赞通知：新点赞且非作者本人 → 通知主题作者 */
+        if (Number(th.uid) !== viewer.uid) {
+          await noticeSend(db, {
+            fromuid: viewer.uid,
+            recvuid: Number(th.uid),
+            type: NoticeType.LIKE,
+            message: noticeLikeHtml(tid, String(th.subject ?? ''), viewer.uid, viewer.username, t),
+            ts: now(),
+          });
+        }
       } catch (e) {
         // 并发双击：两请求都查到「未赞」，第二个 INSERT 撞唯一键 —— 此刻库中确实已有一条赞。
         // 必须保持 existing=null 按「已点赞」返回；置为非空会谎称已取消 + liked:false，前端状态与 DB 相反。
@@ -1082,11 +1093,11 @@ export function threadRoutes(): Hono<ReadEnv> {
     const [forumlist, grouplist] = await Promise.all([loadForumlist(cache, db), loadGrouplist(cache, db)]);
     const ctx = makeAccessCtx(viewer, forumlist, grouplist);
     const post = await db
-      .prepare<{ pid: number; tid: number; pok: number; puid: number; fid: number; tok: number; tuid: number }>(
-        `SELECT p.pid,p.tid,p.ok AS pok,p.uid,t.fid,t.ok AS tok,t.uid AS tuid FROM ${P} p INNER JOIN ${T} t ON t.tid = p.tid WHERE p.pid = ?`,
+      .prepare<{ pid: number; tid: number; pok: number; puid: number; fid: number; tok: number; tuid: number; subject: string }>(
+        `SELECT p.pid,p.tid,p.ok AS pok,p.uid,t.fid,t.ok AS tok,t.uid AS tuid,t.subject FROM ${P} p INNER JOIN ${T} t ON t.tid = p.tid WHERE p.pid = ?`,
       )
       .bind(pid)
-      .first<{ pid: number; tid: number; pok: number; puid: number; fid: number; tok: number; tuid: number }>();
+      .first<{ pid: number; tid: number; pok: number; puid: number; fid: number; tok: number; tuid: number; subject: string }>();
     if (!post) throw new AppError(Code.NOT_FOUND, t('common.postNotFound'));
     if (!forumAccessUser(ctx, Number(post.fid), 'allowread')) throw new AppError(Code.NO_PERMISSION, t('common.groupPermDenied'));
     const seeCheck = hasSeeCheck(grouplist[viewer.gid]);
@@ -1105,6 +1116,16 @@ export function threadRoutes(): Hono<ReadEnv> {
           .prepare('INSERT INTO bbs_post_like (uid,pid,tid,create_date) VALUES (?,?,?,?)')
           .bind(viewer.uid, pid, Number(post.tid), now())
           .run();
+        /* B3 点赞通知：新点赞且非楼层作者本人 → 通知楼层作者 */
+        if (Number(post.puid) !== viewer.uid) {
+          await noticeSend(db, {
+            fromuid: viewer.uid,
+            recvuid: Number(post.puid),
+            type: NoticeType.LIKE,
+            message: noticeLikeHtml(Number(post.tid), String(post.subject ?? ''), viewer.uid, viewer.username, t),
+            ts: now(),
+          });
+        }
       } catch (e) {
         // 并发双击撞唯一约束 → 库中已点赞，按「已点赞」幂等成功（同主题点赞口径，不得倒置为取消）
         const msg = e instanceof Error ? e.message : String(e);

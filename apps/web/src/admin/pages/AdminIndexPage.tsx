@@ -191,6 +191,49 @@ export function AdminIndexPage() {
             />
           </div>
 
+          {/* A2 运营指标行：待审核三队列 + 今日慢查询 + 今日 AI 调用（整卡可点进对应面板） */}
+          <div className="grid grid-cols-2 gap-x-4 lg:grid-cols-3">
+            <Link
+              to="/admin/check"
+              className="group mb-4 flex items-center justify-between gap-3 rounded-[8px] bg-surface p-[1.25rem] shadow-adm-card transition-shadow hover:shadow-[0_4px_16px_rgba(0,0,0,.08)]"
+            >
+              <div className="min-w-0">
+                <p className="m-0 truncate text-sm text-muted">{t('admin_pending', '待审核')}</p>
+                <p className="m-0 mt-1 text-[26px] font-semibold leading-none tabular-nums text-ink">{d.pending.threads + d.pending.posts + d.pending.users}</p>
+                <span className="mt-2 inline-block rounded-[4px] bg-warning/15 px-1.5 py-[2px] text-xs leading-none text-warning">
+                  {t('threads', '主题')} {d.pending.threads} · {t('posts', '帖子')} {d.pending.posts} · {t('users', '用户')} {d.pending.users}
+                </span>
+              </div>
+              <span className="flex size-[46px] shrink-0 items-center justify-center rounded-[10px] bg-canvas text-muted/60 transition-colors group-hover:bg-brand/10 group-hover:text-brand">
+                <Icon name="shield" className="size-[22px]" />
+              </span>
+            </Link>
+            <Link
+              to="/admin/slow-queries"
+              className="group mb-4 flex items-center justify-between gap-3 rounded-[8px] bg-surface p-[1.25rem] shadow-adm-card transition-shadow hover:shadow-[0_4px_16px_rgba(0,0,0,.08)]"
+            >
+              <div className="min-w-0">
+                <p className="m-0 truncate text-sm text-muted">{t('admin_dash_slow_today', '今日慢查询')}</p>
+                <p className="m-0 mt-1 text-[26px] font-semibold leading-none tabular-nums text-ink">{d.ops.slowToday}</p>
+              </div>
+              <span className="flex size-[46px] shrink-0 items-center justify-center rounded-[10px] bg-canvas text-muted/60 transition-colors group-hover:bg-brand/10 group-hover:text-brand">
+                <Icon name="clock" className="size-[22px]" />
+              </span>
+            </Link>
+            <Link
+              to="/admin/ai/audit"
+              className="group mb-4 flex items-center justify-between gap-3 rounded-[8px] bg-surface p-[1.25rem] shadow-adm-card transition-shadow hover:shadow-[0_4px_16px_rgba(0,0,0,.08)]"
+            >
+              <div className="min-w-0">
+                <p className="m-0 truncate text-sm text-muted">{t('admin_dash_ai_today', '今日AI调用')}</p>
+                <p className="m-0 mt-1 text-[26px] font-semibold leading-none tabular-nums text-ink">{d.ops.aiToday}</p>
+              </div>
+              <span className="flex size-[46px] shrink-0 items-center justify-center rounded-[10px] bg-canvas text-muted/60 transition-colors group-hover:bg-brand/10 group-hover:text-brand">
+                <Icon name="trending_up" className="size-[22px]" />
+              </span>
+            </Link>
+          </div>
+
           <div className="grid grid-cols-1 gap-x-4 lg:grid-cols-2">
             <Card
               title={

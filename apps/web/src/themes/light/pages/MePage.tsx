@@ -721,11 +721,13 @@ function FollowSection({ active }: { active: boolean }) {
 
 /* ---------------- 我的消息 ---------------- */
 
-/** 类型页签（全部/评论/系统/其他；type 0 仅筛选不带条件） */
-const NOTICE_TABS: { k: number; key: 'all' | 'comment_label' | 'system_label' | 'other_label' }[] = [
+/** 类型页签（全部/@我/评论/系统/点赞/其他；type 0 仅筛选不带条件） */
+const NOTICE_TABS: { k: number; key: 'all' | 'at_label' | 'comment_label' | 'system_label' | 'like_label' | 'other_label' }[] = [
   { k: 0, key: 'all' },
+  { k: 1, key: 'at_label' },
   { k: 2, key: 'comment_label' },
   { k: 3, key: 'system_label' },
+  { k: 5, key: 'like_label' },
   { k: 99, key: 'other_label' },
 ];
 

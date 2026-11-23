@@ -34,8 +34,9 @@ import { isEnabled, loadExtensionsState } from '../../core/extensions/registry';
 import { loadExtConfig } from '../../core/ext-store';
 import { QUICK_REPLY_EXT_ID, QUICK_REPLY_MANIFEST } from '../../extensions/legacy-extensions';
 import { LIGHT_EXT_ID, parseLightConfig } from '../../extensions/light';
+import { maybeBackfillThreadSummary } from '../../extensions/ai';
 import { grantForPost, postCreditGate, upgradeGroupByCredits } from '../../core/points';
-import { NoticeType, noticeQuoteHtml, noticeReplyHtml, noticeSend } from '../../core/notice';
+import { NoticeType, noticeAtHtml, noticeQuoteHtml, noticeReplyHtml, noticeSend } from '../../core/notice';
 import { banMessage } from '../../core/ban';
 import { associateAttachments } from '../attach/routes';
 import { localizeRemoteImages } from '../attach/remote';
@@ -231,12 +232,29 @@ export async function upgradeAfterGrant(
 }
 
 /** 回帖消息：主题作者评论通知 + 引用通知（type=2）；待审回帖不发（会绕过审核触达） */
+/** 解析正文中的 @提及用户名（去重、去空；仅匹配 2-20 码点的非空白词元） */
+function parseAtNames(message: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const re = /@([^\s@<>]{2,20})/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(message))) {
+    const name = m[1]?.trim() ?? '';
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
 async function sendReplyNotices(
   core: { db: D1b; cache: Cache },
   o: {
     tid: number;
     pid: number;
     fromUid: number;
+    fromUsername: string;
     threadUid: number;
     subject: string;
     message: string;
@@ -263,6 +281,27 @@ async function sendReplyNotices(
       message: noticeQuoteHtml(o.tid, o.subject, o.pid, o.quoteMessage, o.message, t),
       ts: o.ts,
     });
+  }
+  /* B3 @我通知：解析正文 @提及，通知被@且未在回复/引用通知中重复触达的用户 */
+  const atNames = parseAtNames(o.message);
+  if (atNames.length) {
+    const ph = atNames.map(() => '?').join(',');
+    const rows = await core.db
+      .prepare<{ uid: number; username: string }>(`SELECT uid, username FROM bbs_user WHERE username IN (${ph})`)
+      .bind(...atNames)
+      .all();
+    const targets = rows.results
+      .map((r) => ({ uid: Number(r.uid), username: String(r.username) }))
+      .filter((x) => x.uid > 0 && x.uid !== o.fromUid && x.uid !== o.threadUid && x.uid !== o.quoteUid);
+    for (const x of targets) {
+      await noticeSend(core.db, {
+        fromuid: o.fromUid,
+        recvuid: x.uid,
+        type: NoticeType.AT,
+        message: noticeAtHtml(o.tid, o.subject, o.pid, o.fromUid, o.fromUsername, o.message, t),
+        ts: o.ts,
+      });
+    }
   }
 }
 
@@ -394,6 +433,8 @@ export async function createThreadCore(
   const gain = await grantForPost(core, { uid: viewer.uid, isfirst: 1, pid, ts });
   await upgradeAfterGrant(core, viewer.uid, ctx.grouplist, viewer.gid);
   scheduleSeo(deps, tid, 'gen');
+  // #20 服务端 AI 摘要回填：发帖后异步生成更优摘要写 summary 列（waitUntil 后台跑，不拖慢写路径；失败静默）
+  maybeBackfillThreadSummary(deps, { tid, uid: viewer.uid, subject, message });
   return { tid, pid, gain, pending: threadPending };
 }
 
@@ -540,6 +581,7 @@ export async function createReplyCore(
         tid,
         pid,
         fromUid: viewer.uid,
+        fromUsername: viewer.username,
         threadUid: Number(thread.uid),
         subject: String(thread.subject),
         message,

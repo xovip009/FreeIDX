@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="FreeIDX">
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#1f374c"/><stop offset="1" stop-color="#12242f"/>
+  </linearGradient></defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <g transform="translate(256 226) rotate(45)" fill="#ffffff">
+    <rect x="-148" y="-46" width="296" height="92"/>
+    <rect x="-148" y="-46" width="296" height="92" transform="rotate(90)"/>
+  </g>
+  <path d="M92 428 Q256 482 420 428 Q256 450 92 428 Z" fill="#0dc3fc"/>
+</svg>

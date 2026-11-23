@@ -44,6 +44,8 @@ const EXT_ICONS: Record<string, ExtIconMeta> = {
   idx_insert_code: { icon: 'code', tint: 'bg-[#475569]/10 text-[#475569] ring-[#475569]/15' },
   // 简蓝主题（插件中心列表隐藏，详情页仍会用到）
   light: { icon: 'sun', tint: 'bg-[#f59e0b]/10 text-[#f59e0b] ring-[#f59e0b]/15' },
+  // AI 大模型接入
+  ai: { icon: 'bot', tint: 'bg-[#8b5cf6]/10 text-[#8b5cf6] ring-[#8b5cf6]/15' },
 };
 
 /** 未登记插件的回落：通用插头 + 中性灰 */

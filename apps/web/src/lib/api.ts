@@ -858,3 +858,88 @@ export function avatarUrl(uid: number, v: number): string {
   const dir = String(uid).padStart(9, '0').slice(0, 3);
   return `/files/avatar/${dir}/${uid}.png?v=${v}`;
 }
+
+/* ---------------- AI 流式（SSE）---------------- */
+
+/**
+ * AI /ai/chat 流式调用：POST stream:true，逐块回调 onDelta 累加文本。
+ * opts.signal 可取消（停止按钮）：abort 后停止消费，已扣费由服务端决定（中途断开不视为失败）。
+ */
+export async function aiChatStream(
+  payload: {
+    provider: string;
+    prompt: string;
+    action?: 'continue' | 'polish' | 'summarize' | 'translate';
+    targetLang?: string;
+  },
+  onDelta: (delta: string, full: string) => void,
+  opts?: { signal?: AbortSignal },
+): Promise<{ text: string; charged?: number }> {
+  const res = await request(
+    '/ai/chat',
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, stream: true }),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    },
+    60_000, // 流式允许更久（上游生成耗时）
+  );
+
+  // 非流式错误（401/403/429/503 等）：信封仍为 JSON，按标准解包
+  const ct = res.headers.get('content-type') ?? '';
+  if (!ct.includes('text/event-stream')) {
+    const body = (await res.json()) as ApiEnvelope & { data?: unknown };
+    if (body.code === Code.NOT_LOGIN) sessionExpiredNotify?.();
+    if (body.code !== Code.OK) throw new ApiError(body.code, body.message);
+    const d = body.data as { text?: string; charged?: number };
+    return { text: d?.text ?? '', charged: d?.charged };
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) throw new ApiError(Code.SYSTEM_ERROR, 'SSE stream unavailable');
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let full = '';
+  let charged = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        const m = /^data:\s*(.+)$/m.exec(frame.trim());
+        if (!m) continue;
+        const raw = m[1] ?? '';
+        let j: { d?: string; done?: boolean; charged?: number; error?: string };
+        try {
+          const parsed = JSON.parse(raw) as { d?: string; done?: boolean; charged?: number; error?: string };
+          j = parsed;
+        } catch {
+          continue;
+        }
+        if (j.error) throw new ApiError(Code.SYSTEM_ERROR, j.error);
+        if (j.d) {
+          full += j.d;
+          onDelta(j.d, full);
+        }
+        if (j.done) {
+          charged = j.charged ?? 0;
+          break;
+        }
+      }
+      if (charged || /"done"/.test(buffer)) break;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* noop */
+    }
+  }
+  return { text: full, charged };
+}

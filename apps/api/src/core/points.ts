@@ -37,7 +37,9 @@ type PointReason =
   | 'digest'
   | 'checkin'
   /* v 认证申请扣费（v/routes.ts 直写 point_log，reason='v_apply'） */
-  | 'v_apply';
+  | 'v_apply'
+  /* AI 大模型调用计费（extensions/ai：每次 /ai/chat 扣经验值，reason='ai_chat'） */
+  | 'ai_chat';
 
 /** UTC 日序号（每日首帖/每日加分上限幂等键用） */
 export function dayNo(ts: number): number {

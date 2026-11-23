@@ -3,6 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- A1 PWA：可安装（manifest）+ iOS 主屏图标 + 状态栏色（与品牌深蓝一致，见 icons/gen 的 brand-wordmark 色） -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <meta name="theme-color" content="#1f374c" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <!-- 占位标题：构建期读不到后台设置，运行时由 Worker 的 injectShell 替换为「站点名 - 一句话定位」
          （见 apps/api/src/index.ts）；爬虫走 prerender() 的预渲染正文，不读这里。 -->
     <title>FreeIDX</title>
@@ -115,5 +122,13 @@
       </div>
     </div>
     <script type="module" src="/src/main.tsx"></script>
+    <!-- A1 PWA：SW 注册（仅 https/localhost，加载后注册不阻塞首屏；失败静默 = 渐进增强） -->
+    <script>
+      if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+        window.addEventListener('load', function () {
+          navigator.serviceWorker.register('/sw.js').catch(function () {});
+        });
+      }
+    </script>
   </body>
 </html>

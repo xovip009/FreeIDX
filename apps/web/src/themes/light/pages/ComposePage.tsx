@@ -12,7 +12,8 @@ import { BanScope, effectiveBanScope } from '@freeidx/shared';
 import { createThread, fmtDate } from '../../../lib/api';
 import { nonNegInt } from '../../../lib/params';
 import { clearComposeDraft, readComposeDraft, writeComposeDraft } from '../../../lib/compose-draft';
-import { Composer, type ComposerSubmit } from '../../../components/Composer';
+import { type ComposerSubmit } from '../../../components/Composer';
+import { LazyComposer, preloadComposer } from '../../../components/ComposerAsync';
 import { Alert, Button, Card, CardTabs, Modal, TagBadge, cx, inputCls } from '../../../components/ui';
 import { Icon } from '../../../components/icons';
 import { useAuth } from '../../../store/auth';
@@ -68,6 +69,8 @@ export function ComposePage() {
   const grouplist = useAuth((s) => s.grouplist);
   const me = useAuth((s) => s.me);
   const loaded = useAuth((s) => s.loaded);
+  const ext = useAuth((s) => s.ext);
+  const aiEnabled = ext?.['aiEnabled'] === true;
   /* 站点介绍等基础设置按当前界面语言取词 */
   const setting = useLocalizedSetting();
   const openAuth = useAuthModal((s) => s.openAuth);
@@ -193,6 +196,17 @@ export function ComposePage() {
     setSellType(d.sellType);
     setDraftAt(d.savedAt);
   }, [loaded, me]);
+
+  /* 编辑器懒加载（LazyComposer）：空闲期预热 vendor-editor chunk，使展开即就绪（同 ThreadPage 口径） */
+  useEffect(() => {
+    if (!me) return;
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(() => preloadComposer());
+      return () => window.cancelIdleCallback(id);
+    }
+    const id = window.setTimeout(preloadComposer, 2500);
+    return () => window.clearTimeout(id);
+  }, [me]);
 
   /* 草稿自动保存：标题/正文/标签/语言/版块任一变化，静默 800ms 后写本地；
      内容被清空时连同草稿一起清掉（否则下次进页面会把已删掉的内容又恢复出来）。 */
@@ -350,7 +364,7 @@ export function ComposePage() {
           )}
 
           <div className="mt-3">
-            <Composer
+            <LazyComposer
               turnstile
               submitLabel={t('thread_create')}
               busy={create.isPending}
@@ -365,6 +379,7 @@ export function ComposePage() {
               onChange={(c) => setBody(c.html)}
               onSubmit={submit}
               placeholder={t('content_placeholder')}
+              aiProvider={aiEnabled ? String(ext?.['aiDefaultProvider'] ?? 'tongyi') : null}
             />
           </div>
 

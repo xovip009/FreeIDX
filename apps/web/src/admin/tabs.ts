@@ -40,6 +40,12 @@ export const OTHER_TABS: TabItem[] = [
   { k: 'r2', to: '/admin/maintenance/r2', textKey: 'admin_maint_r2', fallback: 'Object Storage' },
   /* 版务日志是本项目新增（独立 mod_log 表），挂在「其他」菜单下 */
   { k: 'modlog', to: '/admin/modlogs', textKey: 'admin_mod_logs', fallback: 'Moderation Logs' },
+  /* AI 调用审计（A1）：观测 /ai/chat 用量/成本/成功率，挂在「其他」菜单下 */
+  { k: 'aiAudit', to: '/admin/ai/audit', textKey: 'admin_ai_audit', fallback: 'AI Audit' },
+  /* 慢查询监控（C3）：D1 查询超阈值落 bbs_slow_query，挂在「其他」菜单下 */
+  { k: 'slow', to: '/admin/slow-queries', textKey: 'admin_slow_queries', fallback: 'Slow Queries' },
+  /* 数据导出（M1）：用户/主题/回帖 → CSV/JSON 下载，挂在「其他」菜单下 */
+  { k: 'export', to: '/admin/export', textKey: 'admin_export', fallback: 'Data Export' },
 ];
 
 /** 支付管理（§15.4）：VIP 计划 / 订单 / 卡密三档（本项目新增） */

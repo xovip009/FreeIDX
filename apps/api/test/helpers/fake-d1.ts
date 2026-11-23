@@ -38,6 +38,8 @@ export interface SqlRule {
   changes?: number | ((params: readonly unknown[]) => number);
   /** 模拟该语句执行时抛错（如唯一约束冲突） */
   throws?: string;
+  /** 写副作用：run/all 执行时回调（用于状态化 mock，如 bbs_cache 的 REPLACE/DELETE 持久化） */
+  apply?: (params: readonly unknown[]) => void;
 }
 
 /**
@@ -78,6 +80,7 @@ export function fakeD1Sql(rules: SqlRule[]) {
       all: async () => {
         const rl = resolve(sql, params);
         maybeThrow(rl);
+        if (rl.apply) rl.apply(params);
         /* 读路径批量化后，原本用 first() 的单行查询会进 db.batch()（batch 只暴露 results 数组）。
            规则里只写了 first 的用例在此按「单行结果集」处理，与真实 D1 的 batch 语义一致。 */
         const r =
@@ -100,6 +103,7 @@ export function fakeD1Sql(rules: SqlRule[]) {
       run: async () => {
         const rl = resolve(sql, params);
         maybeThrow(rl);
+        if (rl.apply) rl.apply(params);
         const changes = typeof rl.changes === 'function' ? rl.changes(params) : rl.changes;
         return { success: true, meta: changes !== undefined ? { changes } : {} };
       },

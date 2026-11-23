@@ -18,6 +18,8 @@ import { useT } from '../lib/i18n';
 import { Turnstile, turnstileDisabled } from './Turnstile';
 import { VideoEmbed } from './VideoEmbed';
 import { Button } from './ui';
+import { markdownToHtml, looksLikeMarkdown } from './MarkdownHelper';
+import { AiAssistButtons } from './AiAssistButtons';
 
 export interface ComposerChange {
   html: string;
@@ -57,6 +59,8 @@ interface ComposerProps {
   hideSubmitBar?: boolean;
   /** 隐藏提交栏时的外部入口：页面按钮调用该 ref 即触发内部 submit（空正文 / 人机验证校验保持一致） */
   submitRef?: MutableRefObject<(() => void) | null>;
+  /** AI 辅助：当前可用 provider 名（如 'deepseek'），传 null 隐藏 AI 按钮 */
+  aiProvider?: string | null;
   onChange?: (c: ComposerChange) => void;
   onSubmit?: (c: ComposerSubmit) => void | Promise<unknown>;
   onCancel?: () => void;
@@ -65,8 +69,7 @@ interface ComposerProps {
 /**
  * 剪贴板/拖拽里的图片文件（截图、本地文件）：命中即由前端先传到 R2 再插入正文。
  * 带 text/html 的「网页内容」不拦截——保留默认粘贴（外链图片由服务端写时转存，
- * 前端硬拦会连正文文字一起吞掉）。
- */
+ * 前端硬拦会连正文文字一起吞掉）。纯 Markdown 文本也拦截 → 转 HTML 后插入。 */
 function imageFilesOf(dt: DataTransfer | null): File[] {
   if (!dt || dt.types.includes('text/html')) return [];
   const out: File[] = [];
@@ -113,6 +116,7 @@ export function Composer(props: ComposerProps) {
     editorHeightClass = 'min-h-[8rem]',
     hideSubmitBar = false,
     submitRef,
+    aiProvider,
     onChange,
     onSubmit,
     onCancel,
@@ -125,6 +129,9 @@ export function Composer(props: ComposerProps) {
   const [tsToken, setTsToken] = useState('');
   const [tsNonce, setTsNonce] = useState(0);
   const [emojiOpen, setEmojiOpen] = useState(false);
+  // #17 Markdown 双栏模式：mdMode=源码+预览双栏；mdText=源码内容（提交时 markdownToHtml 转 HTML）
+  const [mdMode, setMdMode] = useState(false);
+  const [mdText, setMdText] = useState('');
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const fileRef = useRef<HTMLInputElement>(null);
@@ -157,6 +164,15 @@ export function Composer(props: ComposerProps) {
       },
       // 粘贴/拖入图片文件（截图、拷自其它应用）→ 直接上传 R2 并插入站内地址；顺序上传保证图片次序
       handlePaste: (_view, event) => {
+        // Markdown 文本粘贴 → 转 HTML
+        const text = event.clipboardData?.getData('text/plain');
+        if (text && looksLikeMarkdown(text)) {
+          event.preventDefault();
+          const html = markdownToHtml(text);
+          editor?.chain().focus().insertContent(html).run();
+          emit(editor, attachRef.current);
+          return true;
+        }
         const files = imageFilesOf(event.clipboardData);
         if (!files.length) return false;
         event.preventDefault();
@@ -267,9 +283,24 @@ export function Composer(props: ComposerProps) {
     emit(editor, next);
   };
 
+  /** 进入 Markdown 双栏（#17）：当前富文本纯文本作为源码初值 */
+  const enterMd = () => {
+    setMdText(editor?.getText() ?? '');
+    setMdMode(true);
+  };
+  /** 退出 Markdown 双栏：源码转 HTML 回填富文本编辑器（仅当有源码）；空源码保留富文本原状 */
+  const exitMd = () => {
+    if (mdText.trim()) {
+      editor?.commands.setContent(markdownToHtml(mdText));
+      emit(editor, attachRef.current);
+    }
+    setMdMode(false);
+  };
+
   const submit = async () => {
     if (!editor) return;
-    const html = editor.getHTML();
+    // #17：Markdown 模式下源码转 HTML 提交；否则直接取富文本 HTML
+    const html = mdMode ? markdownToHtml(mdText) : editor.getHTML();
     const text = html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim();
     // 纯视频帖（正文只有一个播放器）也算有内容，不能被「请输入内容」拦下
     const hasVideo = /<iframe[^>]*\bsrc="[^"]+"/i.test(html);
@@ -352,6 +383,10 @@ export function Composer(props: ComposerProps) {
         <button type="button" className={`${btn} ${emojiOpen ? 'bg-[rgba(41,151,247,0.1)] text-brand' : ''}`} disabled={!editor} onClick={() => setEmojiOpen((v) => !v)}>
           {t('emoji_label')}
         </button>
+        {/* AI 辅助写作（续写/润色/摘要/翻译） */}
+        {aiProvider && editor && (
+          <AiAssistButtons editor={editor} provider={aiProvider} />
+        )}
         {/* 插入付费内容（正文中插入 [ttPay] 标记段） */}
         {allowSell && (
           <button
@@ -366,6 +401,15 @@ export function Composer(props: ComposerProps) {
             {t('insert_paid_content')}
           </button>
         )}
+        {/* #17 Markdown 源码/预览双栏模式切换（左写右预览，提交时 markdownToHtml 转 HTML） */}
+        <button
+          type="button"
+          className={`${btn} ${mdMode ? 'bg-[rgba(41,151,247,0.1)] text-brand' : ''}`}
+          disabled={!editor}
+          onClick={() => (mdMode ? exitMd() : enterMd())}
+        >
+          {mdMode ? t('md_editor_mode') : t('md_source_mode')}
+        </button>
       </div>
       {/* 表情面板（高 145px 滚动，hover 放大 1.5） */}
       {emojiOpen && editor && (
@@ -386,7 +430,24 @@ export function Composer(props: ComposerProps) {
           ))}
         </div>
       )}
-      <EditorContent editor={editor} />
+      {/* #17 Markdown 双栏：左源码 textarea，右实时预览（markdownToHtml） */}
+      {mdMode ? (
+        <div className="grid grid-cols-2 gap-2 px-3 py-2">
+          <textarea
+            className={`${editorHeightClass} w-full resize-y rounded-[4px] border border-zh-line bg-card px-3 py-2 text-sm leading-6 text-foreground outline-none focus:border-[#a0cfff]`}
+            value={mdText}
+            placeholder={placeholder}
+            spellCheck={false}
+            onChange={(e) => setMdText(e.target.value)}
+          />
+          <div
+            className={`${editorHeightClass} overflow-y-auto rounded-[4px] border border-zh-line bg-card px-3 py-2 text-sm leading-6 break-words post-body`}
+            dangerouslySetInnerHTML={{ __html: markdownToHtml(mdText) }}
+          />
+        </div>
+      ) : (
+        <EditorContent editor={editor} />
+      )}
       {attach.length > 0 && (
         <div className="flex flex-wrap gap-2 px-3 pb-2">
           {attach.map((a) => (

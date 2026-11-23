@@ -181,18 +181,20 @@ function GoTop() {
   );
 }
 
-/** 暗色三态切换：自动→日间→夜间 */
+/** 暗色四态切换：跟随系统→按时段自动→日间→夜间 */
 function ThemeSwitch() {
   const t = useT();
   const mode = useThemeMode((s) => s.mode);
   const cycle = useThemeMode((s) => s.cycle);
   const label =
-    mode === 'auto'
-      ? t('theme_mode_auto')
-      : mode === 'day'
-        ? t('theme_mode_day')
-        : t('theme_mode_night');
-  const icon: IconName = mode === 'auto' ? 'refresh_cw' : mode === 'day' ? 'sun' : 'moon';
+    mode === 'system'
+      ? t('theme_mode_system')
+      : mode === 'auto'
+        ? t('theme_mode_auto')
+        : mode === 'day'
+          ? t('theme_mode_day')
+          : t('theme_mode_night');
+  const icon: IconName = mode === 'system' ? 'monitor' : mode === 'auto' ? 'refresh_cw' : mode === 'day' ? 'sun' : 'moon';
   return (
     <button
       type="button"
