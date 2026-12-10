@@ -165,10 +165,13 @@ describe('临时附件 GC（每小时档：条件删行成功后才删对象，�
     expect(deleted).toEqual([
       'tmp/1.png',
       'attach/thumb/1.webp',
+      'attach/wide/1.webp',
       'tmp/2.png',
       'attach/thumb/2.webp',
+      'attach/wide/2.webp',
       'tmp/3.png',
       'attach/thumb/3.webp',
+      'attach/wide/3.webp',
     ]);
     const dels = d.calls.filter((c) => /DELETE FROM bbs_attach WHERE aid = \?/.test(c.sql));
     expect(dels.map((c) => c.params[0])).toEqual([1, 2, 3]);
@@ -186,7 +189,7 @@ describe('临时附件 GC（每小时档：条件删行成功后才删对象，�
     const n = await attachGc(d.cron, NOW);
     expect(n).toBe(2);
     expect(deleted).not.toContain('tmp/2.png');
-    expect(deleted).toEqual(['tmp/1.png', 'attach/thumb/1.webp', 'tmp/3.png', 'attach/thumb/3.webp']);
+    expect(deleted).toEqual(['tmp/1.png', 'attach/thumb/1.webp', 'attach/wide/1.webp', 'tmp/3.png', 'attach/thumb/3.webp', 'attach/wide/3.webp']);
   });
 
   it('无过期附件 → 不发任何 R2/D1 操作', async () => {

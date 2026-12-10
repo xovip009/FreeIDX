@@ -16,27 +16,26 @@
 
 ## 1. 部署前：准备 Cloudflare 资源
 
-CI（`.github/workflows/deploy.yml`）会自动创建/复用 D1 与 KV，但首次需要账号权限。两种方式：
+CI（`.github/workflows/deploy.yml`）**默认只复用已有资源**：D1/KV/R2 任一缺失都会失败。首次上线才需要显式授权创建。两种方式：
 
-**方式 A（推荐）：靠 CI 自动开通**
-- 仓库设为 `main` 分支受保护，推 `main` 即触发 `deploy`。
-- 首次手动触发：Actions → `Deploy to Cloudflare` → Run workflow → 勾选 `run_seed`（导入 `seed/seed.sql` 初始版块 + 首管账号）。
-- 之后每次推 `main`：迁移自动 apply（`--remote`），静态 + Worker 一体部署。
+**方式 A（推荐）：靠 CI 部署**
+- `apps/api/wrangler.toml` 中 D1/KV 已写入本项目真实 ID，不是占位符；R2 桶名固定为 `freeidx-files`。
+- 首次手动触发：Actions → `Deploy to Cloudflare` → Run workflow → 勾选 `allow_create_resources=true`（资源不存在时允许创建），需要初始数据时再勾 `run_seed`。
+- 之后每次推 `main`：迁移自动 apply（`--remote`），校验远端 schema 与 `schema.sql` 快照一致，构建并部署，最后请求 `/healthz` 验收（非 `status=ok` 即部署失败）。
+- 生产环境 `production` 可在仓库 Settings → Environments 配置 required reviewers 做发布审批。
 
 **方式 B：本地 wrangler 手动**
 ```bash
 npx pnpm install
 cd apps/api
 
-# 1. 创建资源（CI 也会做，二选一）
-npx wrangler d1 create freeidx
-npx wrangler kv namespace create freeidx-cache
-
-# 2. 把真实 ID 回填到 apps/api/wrangler.toml（或走 CI 的自动注入，本地则手动）
+# 1. 确认 wrangler.toml 中的 D1/KV ID 属于你的账号；换账号自建时按下面命令创建后替换：
+#    npx wrangler d1 create freeidx
+#    npx wrangler kv namespace create freeidx-cache
 #    [[d1_databases]] database_id = <你的 D1 ID>
 #    [[kv_namespaces]]   id        = <你的 KV ID>
 
-# 3. 建 R2 桶（CI 自动；本地手动）
+# 2. 建 R2 桶（若目标账号下还没有）
 npx wrangler r2 bucket create freeidx-files
 
 # 4. 配置密钥（必须）

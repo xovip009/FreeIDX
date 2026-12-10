@@ -8,7 +8,7 @@ import {
   type SiteSetting,
   type UserBrief,
 } from '@freeidx/shared';
-import { bootstrap, login, logout, onSessionExpired, register, type LoginResult, type RegisterResult } from '../lib/api';
+import { bootstrap, login, logout, mfaVerify, onSessionExpired, register, type LoginResult, type RegisterResult } from '../lib/api';
 import { queryClient } from '../lib/query-client';
 
 /**
@@ -91,6 +91,10 @@ interface AuthState {
     avatar_auto?: string;
     /** 主页背景预设编号（user.bgimg，'0'=默认 bg-0.png） */
     bgimg?: string;
+    /** B3：有有效后台角色（staff_role），与 gid=1 一起作为后台准入依据 */
+    hasAdminRole?: boolean;
+    /** C2：staff_role 授权版块（0=全站），版务批量条以此为准，不再前端猜 gid */
+    modFids?: number[];
   }) | null;
   /** 站点运行数据（posts/users 计数，bootstrap 随下发） */
   runtime?: { posts: number; users: number };
@@ -104,12 +108,15 @@ interface AuthState {
   load: (force?: boolean) => Promise<void>;
   refresh: () => Promise<void>;
   signIn: (input: { account: string; password: string; turnstileToken?: string }) => Promise<LoginResult>;
+  /** A1：二步校验通过后换取正式会话（与 signIn 同款缓存刷新） */
+  verifyMfa: (ticket: string, code: string) => Promise<LoginResult>;
   signUp: (input: {
     username: string;
     email: string;
     password: string;
     emailCode?: string;
     turnstileToken?: string;
+    passwordScore?: number;
   }) => Promise<RegisterResult>;
   signOut: () => Promise<void>;
 }
@@ -182,9 +189,18 @@ export const useAuth = create<AuthState>((set, get) => ({
   // 鉴权态变更后失效全量 react-query 缓存：详情/列表的 allowupdate/allowdelete/计数由服务端按访问者下发，须随之刷新
   signIn: async (input) => {
     const r = await login({ account: input.account, password: md5Hex(input.password), turnstileToken: input.turnstileToken });
+    /* A1：口令正确但需二步校验时，服务端不签发会话，只回票据。此时不能刷新 bootstrap
+     * （否则会把游客态当成已登录写入 store），交由前端转二步表单处理。 */
+    if (r.mfaRequired) return r;
     await get().load(true);
     // 跨账号切换必须清空查询缓存：私域 key（['me']/['my-credits']/['my-favorites']…）不含 uid，
     // invalidate 只标 stale，新账号首帧仍会渲染上一账号的邮箱/余额/订单。
+    queryClient.clear();
+    return r;
+  },
+  verifyMfa: async (ticket, code) => {
+    const r = await mfaVerify(ticket, code);
+    await get().load(true);
     queryClient.clear();
     return r;
   },
@@ -195,6 +211,7 @@ export const useAuth = create<AuthState>((set, get) => ({
       password: md5Hex(input.password),
       emailCode: input.emailCode,
       turnstileToken: input.turnstileToken,
+      passwordScore: input.passwordScore,
     });
     await get().load(true);
     queryClient.clear();

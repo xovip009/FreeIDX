@@ -2,34 +2,40 @@ import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClie
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { Code, PageSize, type FavoriterItem, type FrontKey, type HotPostsData, type PostItem, type ThreadDetail } from '@freeidx/shared';
-import { ApiError, apiGet, checkAudit, createReply, deletePost, fetchPostReplies, fetchQuickReplyMessage, fmtDate, getThreadPaylist, modThreads, payThread, recycleThread, toggleFavorite, toggleLike, togglePostLike, updatePost } from '../../../lib/api';
+import { ApiError, apiGet, checkAudit, createReply, deletePost, fetchPostReplies, fetchQuickReplyMessage, fmtDate, getThreadPaylist, modThreads, payThread, recycleThread, submitReport, tipThread, toggleFavorite, toggleLike, togglePostLike, updatePost } from '../../../lib/api';
 import { apiErrorMessage } from '../../../lib/errors';
 import { idParam, posInt } from '../../../lib/params';
 import { AttachRows } from '../../../components/AttachRows';
 import { AiArticleSummary } from '../../../components/AiArticleSummary';
 import { Avatar } from '../../../components/Avatar';
+import { ContentLangHint } from '../../../components/ContentLangHint';
 import type { ComposerSubmit, QuotedSummary } from '../../../components/Composer';
 import { LazyComposer, preloadComposer } from '../../../components/ComposerAsync';
 import { Icon } from '../../../components/icons';
 import { InsertCode, useInsertCodes } from '../../../components/InsertCode';
 import { Lightbox } from '../../../components/Lightbox';
-import { clearReplyDraft, readReplyDraft, writeReplyDraft } from '../../../lib/reply-draft';
+import { clearReplyDraft, readReplyDraft, writeReplyDraft, type ReplyDraft } from '../../../lib/reply-draft';
+import { dropCloudDraft, fetchCloudDraft, parseHistoryDraft, pushCloudDraft } from '../../../lib/cloud-draft';
+import { DraftHistorySelect, type DraftHistoryItem } from '../../../components/DraftHistorySelect';
 import { Pagination } from '../../../components/Pagination';
 import { PmButton } from '../../../components/PmButton';
 import { PostCard } from '../../../components/PostCard';
+import { ReadingProgress } from '../../../components/ReadingProgress';
+import { ShareButton } from '../../../components/ShareButton';
 import { RelatedThreads } from '../../../components/RelatedThreads';
 import { ThreadSkeleton } from '../../../components/ThreadSkeleton';
 import { ThreadToc } from '../../../components/ThreadToc';
 import { VBadge } from '../../../components/VBadge';
 import { NotFoundPage } from './NotFoundPage';
-import { Turnstile, turnstileDisabled } from '../../../components/Turnstile';
+import { Turnstile, turnstileDisabled, type TurnstileStatus } from '../../../components/Turnstile';
 import { VirtualList } from '../../../components/VirtualList';
-import { Alert, Breadcrumb, Button, Card, Modal, TagBadge, cx, inputCls } from '../../../components/ui';
+import { Alert, Breadcrumb, Button, Card, Modal, QueryErrorRow, TagBadge, cx, inputCls } from '../../../components/ui';
 import { useReadUnread } from '../../../hooks/useReadUnread';
 import { LG_UP, useMediaQuery } from '../../../hooks/useMediaQuery';
 import { useAuth } from '../../../store/auth';
 import { useAuthModal } from '../../../store/authModal';
 import { useT, useGroupName, useForumName, useLocalizedSetting } from '../../../lib/i18n';
+import { themedBg } from '../../../lib/asset-url';
 import { useLight } from '../../../store/theme';
 import type { UserProfile } from './UserPage';
 
@@ -176,6 +182,33 @@ function PrevNextCards({ prev, next }: { prev: { tid: number; subject: string } 
 }
 
 /**
+ * C3 同系列导航（按当前主题标签命中，服务端下发 series）：
+ * 与 related 插件互为补充——无需插件启用，标签主题天然可按系列浏览；最多 5 条。
+ */
+function SeriesCard({ items }: { items: { tid: number; subject: string }[] }) {
+  const t = useT();
+  if (!items.length) return null;
+  return (
+    <div className="zh-card mb-4 p-4">
+      <div className="mb-2 flex items-center gap-1.5 text-sm font-medium">
+        <Icon name="book" className="size-4 text-brand" />
+        {t('series_threads')}
+      </div>
+      <ul className="m-0 grid list-none gap-1.5 p-0 sm:grid-cols-2">
+        {items.map((x) => (
+          <li key={x.tid} className="min-w-0">
+            <Link to={`/thread/${x.tid}`} className="group flex items-center gap-1.5 text-sm">
+              <Icon name="arrow_right" className="size-3.5 shrink-0 text-lt-grey" />
+              <span className="truncate text-foreground transition-colors group-hover:text-brand">{x.subject}</span>
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/**
  * 主题详情：
  * 面包屑（右侧浏览/回复/点赞/收藏）+ 左悬浮工具栏（回复/点赞/收藏/版务，仅 lg+）
  * + 主贴卡（card-thread：卡头标题 + 作者行，卡体正文/标签/附件，卡脚插件区）
@@ -212,6 +245,8 @@ export function ThreadPage() {
   const [draftAt, setDraftAt] = useState(0);
   const [quickTs, setQuickTs] = useState('');
   const [quickNonce, setQuickNonce] = useState(0);
+  /** 快捷回复挂件加载状态：区分「未验证」与「加载失败」，失败时给明确提示 */
+  const [quickTsStatus, setQuickTsStatus] = useState<TurnstileStatus>('loading');
   const [quickErr, setQuickErr] = useState('');
   const { markRead } = useReadUnread();
   const me = useAuth((s) => s.me);
@@ -219,23 +254,44 @@ export function ThreadPage() {
   /* D1 回帖草稿：首次进入（me+tid 就绪）按主题恢复一次；之后编辑自动暂存（防抖 800ms）、成功清除。
    * 按 tid 分键：切主题各自恢复，不互相覆盖。 */
   const restoredTidRef = useRef<number>(-1);
+  /** A1 云端草稿乐观锁基线：上次见到的云端版本；未拉取到时为 0（等价于旧行为，不误锁） */
+  const cloudBaseRef = useRef(0);
+  const [draftHistory, setDraftHistory] = useState<DraftHistoryItem[]>([]);
+  const [draftConflict, setDraftConflict] = useState(false);
+  const applyReplyDraft = (d: ReplyDraft | null) => {
+    if (!d) return;
+    setQuick(d.quick);
+    setQuoted(d.quoted);
+    setAdvanced(d.advanced);
+    setAdvHtml(d.html);
+    setDraftAt(d.savedAt);
+  };
   useEffect(() => {
     if (!me || !tid || restoredTidRef.current === tid) return;
     restoredTidRef.current = tid;
-    const d = readReplyDraft(me.uid, tid);
-    if (d) {
-      setQuick(d.quick);
-      setQuoted(d.quoted);
-      setAdvanced(d.advanced);
-      setAdvHtml(d.html);
-      setDraftAt(d.savedAt);
+    setDraftConflict(false);
+    const local = readReplyDraft(me.uid, tid);
+    applyReplyDraft(local);
+    /* A1 云同步：登录后异步拉云端，时间戳更新则覆盖本地（跨设备续写）；失败静默 */
+    if (me) {
+      void fetchCloudDraft<Omit<ReplyDraft, 'savedAt'>>('reply', tid).then((r) => {
+        setDraftHistory(r.history);
+        cloudBaseRef.current = r.draft?.savedAt ?? 0;
+        if (r.draft && r.draft.savedAt > (local?.savedAt ?? 0)) applyReplyDraft(r.draft);
+      });
     }
   }, [me, tid]);
   useEffect(() => {
     if (!me || !tid) return;
     const timer = window.setTimeout(() => {
-      writeReplyDraft(me.uid, tid, { quick, quoted, advanced, html: advHtml });
-      setDraftAt(Date.now());
+      const savedAt = writeReplyDraft(me.uid, tid, { quick, quoted, advanced, html: advHtml });
+      setDraftAt(savedAt);
+      /* A1 云同步：带上次云端版本做乐观锁，冲突时保留本地草稿并提示（不阻断回帖） */
+      void pushCloudDraft('reply', tid, { quick, quoted, advanced, html: advHtml, savedAt }, cloudBaseRef.current).then((r) => {
+        if (r.savedAt === 0) return; // 网络失败：fail-soft，本地草稿仍在，不提示冲突
+        cloudBaseRef.current = r.savedAt;
+        setDraftConflict(!r.accepted);
+      });
     }, 800);
     return () => window.clearTimeout(timer);
   }, [me, tid, quick, quoted, advanced, advHtml]);
@@ -301,15 +357,15 @@ export function ThreadPage() {
   });
   /* 楼层「查看所有回复」弹层（show_all_reply）：按下入口楼层 pid 拉取其全部直接回复 */
   const [repliesPid, setRepliesPid] = useState<number | null>(null);
-  /* 图片灯箱（B2）：点击帖子正文图片大图查看 */
-  const [lightbox, setLightbox] = useState<string | null>(null);
+  /* 图片灯箱（B2）：点击帖子正文图片大图查看；P7 补 alt——捕获原图 alt（markdown ![alt](url)）随灯箱传递 */
+  const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   useEffect(() => {
     const onClick = (e: globalThis.MouseEvent) => {
       const img = (e.target as HTMLElement).closest?.('.post-body img');
       if (!(img instanceof HTMLImageElement)) return;
       if (!img.src) return;
       e.preventDefault();
-      setLightbox(img.src);
+      setLightbox({ src: img.src, alt: img.alt || '' });
     };
     document.addEventListener('click', onClick, true);
     return () => document.removeEventListener('click', onClick, true);
@@ -412,8 +468,33 @@ export function ThreadPage() {
     placeholderData: keepPreviousData,
   });
 
+  /* B3 举报：点击 footer 举报按钮 → 弹窗填理由 → 提交 */
+  const [reportPid, setReportPid] = useState<number | null>(null);
+  const [reportReason, setReportReason] = useState('');
+  const [reportMsg, setReportMsg] = useState('');
+  const reportMut = useMutation({
+    mutationFn: () => submitReport(tid, reportPid ?? 0, reportReason),
+    onSuccess: () => { setReportMsg(t('report_sent')); setReportPid(null); setReportReason(''); },
+    onError: (e) => setReportMsg(apiErrorMessage(e, t('operation_failed'))),
+  });
+
   /* A4 点赞 / A5 收藏 toggle：乐观翻转 + 失败回滚，settled 后以服务端计数为准 */
   const [socialErr, setSocialErr] = useState('');
+  /* A4 打赏：档位 prompt 选择（1/5/10/50/100 经验），成功/失败复用 socialErr 提示 */
+  const tipMut = useMutation({
+    mutationFn: (amount: number) => tipThread(tid, amount),
+    onSuccess: (r) => { setSocialErr(t('tip_sent', { n: r.amount })); void useAuth.getState().load(); },
+    onError: (e) => setSocialErr(apiErrorMessage(e, t('operation_failed'))),
+  });
+  const onTip = () => {
+    if (!me) { openAuth(); return; }
+    const raw = window.prompt(t('tip_prompt'), '10');
+    if (raw === null) return;
+    const amount = Number(raw);
+    if (![1, 5, 10, 50, 100].includes(amount)) { setSocialErr(t('tip_invalid')); return; }
+    setSocialErr('');
+    tipMut.mutate(amount);
+  };
   const like = useMutation({
     mutationFn: () => toggleLike(tid),
     onMutate: async () => {
@@ -562,8 +643,11 @@ export function ThreadPage() {
     },
     onSuccess: () => {
       setQuoted(null);
-      // D1 回帖草稿：提交成功即清空本地暂存，回到快捷回复默认态
-      if (me) clearReplyDraft(me.uid, tid);
+      // D1 回帖草稿：提交成功即清空本地暂存，回到快捷回复默认态；A1 云端同步删除
+      if (me) {
+        clearReplyDraft(me.uid, tid);
+        void dropCloudDraft('reply', tid);
+      }
       setQuick('');
       setAdvanced(false);
       setAdvHtml('');
@@ -647,7 +731,7 @@ export function ThreadPage() {
     requestAnimationFrame(() => document.getElementById('quick_reply_text')?.focus());
   };
 
-  /** overrideText：快速回复下拉选中即发（赋值后立刻提交，不等 React 状态回写） */
+  /** 提交快速回复；overrideText 供未来「直接提交预设文本」场景使用，当前下拉仅填入不提交 */
   const submitQuick = async (overrideText?: string) => {
     setQuickErr('');
     const text = (overrideText ?? quick).trim();
@@ -656,7 +740,8 @@ export function ThreadPage() {
       return;
     }
     if (!turnstileDisabled() && !quickTs) {
-      setQuickErr(t('please_complete_captcha'));
+      // 加载失败不静默放行：后端仍校验 token，用户点挂件重试成功后再提交
+      setQuickErr(t(quickTsStatus === 'failed' ? 'captcha_load_failed' : 'please_complete_captcha'));
       return;
     }
     const html = `<p>${text.split(/\n+/).map(esc).join('</p><p>')}</p>`;
@@ -668,19 +753,33 @@ export function ThreadPage() {
     } finally {
       // token 一次性 ⇒ 不论成败都重挂换发
       setQuickTs('');
+      setQuickTsStatus('loading');
       setQuickNonce((n) => n + 1);
     }
   };
 
-  /** 快速回复下拉：选中非默认项 → 文本填入回复框并立即提交；完毕后下拉复位 */
-  const onQuickReplyPick = async (idx: number) => {
+  /** 常用回复下拉项：内置预设（5 条）+ 插件后台自定义（去重），始终可用，不依赖插件开关 */
+  const quickOptions = Array.from(
+    new Set([
+      t('quick_preset_1'),
+      t('quick_preset_2'),
+      t('quick_preset_3'),
+      t('quick_preset_4'),
+      t('quick_preset_5'),
+      ...(quickReplyMsg.data?.options ?? []),
+    ]),
+  );
+
+  /** 常用回复下拉：选中后追加到输入框（保留已恢复草稿）、聚焦光标、下拉复位；不自动发帖 */
+  const onQuickReplyPick = (idx: number) => {
     setQuickSel(idx);
     if (idx <= 0) return;
-    const text = quickReplyMsg.data?.options[idx] ?? '';
+    const text = quickOptions[idx - 1] ?? '';
     if (!text) return;
-    setQuick(text);
-    await submitQuick(text);
+    setQuick((v) => (v ? `${v.replace(/\s+$/, '')}\n${text}` : text));
     setQuickSel(0);
+    composerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    requestAnimationFrame(() => document.getElementById('quick_reply_text')?.focus());
   };
 
   const removeOp = async () => {
@@ -760,6 +859,7 @@ export function ThreadPage() {
 
   return (
     <>
+      <ReadingProgress sourceId="thread-first-post" />
       <div className="flex flex-col gap-5 lg:flex-row">
         {/* ============ 左侧悬浮工具栏（thread_left_switch：仅 lg+）============ */}
         {th && d && light.threadLeftSwitch && (
@@ -797,6 +897,8 @@ export function ThreadPage() {
                 </button>
                 <span className={barBadge}>{d.favorites}</span>
               </div>
+              {/* A1 原生分享（lg+ 大按钮） */}
+              {th && <ShareButton subject={th.subject} siteName={setting?.sitename || 'FreeIDX'} variant="bar" />}
               {perms?.allowmod && (
                 <div className="flex flex-col items-center gap-2">
                   <button type="button" className={barBtnSm} title={th.top > 0 ? t('mod_untop') : t('mod_top')} aria-label={th.top > 0 ? t('mod_untop') : t('mod_top')} onClick={() => { setModVal(th.top); setModErr(''); setModDlg('top'); }}>
@@ -865,6 +967,8 @@ export function ThreadPage() {
                   >
                     <Icon name="users" className="size-3.5" />
                   </button>
+                  {/* A1 原生分享：原生面板优先，降级复制（所有屏幕可见） */}
+                  <ShareButton subject={th.subject} siteName={setting?.sitename || 'FreeIDX'} />
                 </>
               }
             />
@@ -872,7 +976,32 @@ export function ThreadPage() {
 
           {socialErr && <p className="mb-2 text-xs text-destructive">{socialErr}</p>}
 
-          {q.isError && <p className="mb-4 text-sm text-destructive">{(q.error as Error).message}</p>}
+          {reportPid !== null && (
+            <Modal
+              title={t('report')}
+              onClose={() => setReportPid(null)}
+              footer={
+                <>
+                  <Button variant="secondary" onClick={() => setReportPid(null)}>{t('close')}</Button>
+                  <Button variant="danger" disabled={!reportReason.trim() || reportMut.isPending} onClick={() => reportMut.mutate()}>
+                    {t('report_submit')}
+                  </Button>
+                </>
+              }
+            >
+              <p className="mb-3 text-sm text-muted">{t('report_hint')}</p>
+              <textarea
+                className={cx(inputCls, 'min-h-[96px] w-full')}
+                maxLength={200}
+                placeholder={t('report_reason')}
+                value={reportReason}
+                onChange={(e) => setReportReason(e.target.value)}
+              />
+              {reportMsg && <p className="mt-2 text-xs text-destructive">{reportMsg}</p>}
+            </Modal>
+          )}
+
+          {q.isError && <QueryErrorRow message={(q.error as Error).message} onRetry={() => void q.refetch()} retrying={q.isFetching} />}
 
           {/* 主题审核提示（alert-secondary 三态；see_check 附现场按钮） */}
           {th && th.ok !== 1 && (
@@ -938,6 +1067,7 @@ export function ThreadPage() {
                     )}
                     {th.subject}
                   </h1>
+                  {th.lang && <div className="mt-1"><ContentLangHint lang={th.lang} /></div>}
                   <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-lt-grey">
                     <Link to={`/user/${th.uid}`} aria-label={th.username} className="shrink-0">
                       {/* 加V认证徽章（主贴作者头像右下角 V 标，title=头衔） */}
@@ -1023,6 +1153,20 @@ export function ThreadPage() {
                   >
                     <Icon name="chat_bubbles" className="size-4" /> {t('reply')}
                   </button>
+                  <button
+                    type="button"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[4px] px-3 text-sm text-lt-grey transition-colors hover:text-brand"
+                    onClick={onTip}
+                  >
+                    <Icon name="medal" className="size-4" /> {t('tip')}
+                  </button>
+                  <button
+                    type="button"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[4px] px-3 text-sm text-lt-grey transition-colors hover:text-destructive"
+                    onClick={() => { setReportPid(0); setReportReason(''); setReportMsg(''); }}
+                  >
+                    <Icon name="flag" className="size-4" /> {t('report')}
+                  </button>
                 </footer>
               }
             >
@@ -1043,6 +1187,9 @@ export function ThreadPage() {
                       busy={edit.isPending}
                       allowSell={canSell && opSellOn}
                       aiProvider={aiProvider}
+                      /* 编辑窗口对标发帖页（v2.7.1）：正文区固定 700px、超出在编辑器内滚动，
+                         使富文本/ Markdown 两种模式的菜单栏都固定在编辑窗口顶部，不再随页面滚出 */
+                      editorHeightClass="h-[700px] max-h-[700px] overflow-y-auto"
                       onSubmit={(c) => {
                         const subject = opSubject.trim();
                         if (!subject) throw new Error(t('please_input_subject'));
@@ -1147,7 +1294,7 @@ export function ThreadPage() {
                           .split(',')
                           .filter(Boolean)
                           .map((n) => (
-                            <TagBadge key={n} name={n} style={tagDefs.get(n) ?? 'primary'} to={`/forum/${th.fid}?tag=${encodeURIComponent(n)}`} />
+                            <TagBadge key={n} name={n} style={tagDefs.get(n) ?? 'primary'} to={`/tags/${encodeURIComponent(n)}`} />
                           ))}
                       </div>
                     )}
@@ -1226,23 +1373,26 @@ export function ThreadPage() {
                         </div>
                       ) : (
                         <div className="mt-2">
-                          {/* 快速回复下拉（直出在回复框上方，选中即填入并提交） */}
-                          {quickReplyMsg.data?.enabled && quickReplyMsg.data.options.length > 0 && (
+                          {/* 常用回复下拉（内置预设 + 插件自定义；选中填入文本框，不自动发帖） */}
+                          <div className="mb-2 flex flex-wrap items-center gap-2">
+                            <label htmlFor="quick_reply_message" className="shrink-0 text-xs text-lt-grey">
+                              {t('quick_reply_preset_label')}
+                            </label>
                             <select
                               id="quick_reply_message"
-                              aria-label={t('quick_reply_label')}
-                              className="mb-2 h-10 w-full rounded-[4px] border border-[#ced4da] bg-card px-2 text-sm text-foreground outline-none transition-colors focus:border-[#a0cfff] focus:ring-3 focus:ring-[rgba(64,158,255,0.25)]"
+                              aria-label={t('quick_reply_select')}
+                              className="h-9 min-w-0 flex-1 rounded-[4px] border border-[#ced4da] bg-card px-2 text-sm text-foreground outline-none transition-colors focus:border-[#a0cfff] focus:ring-3 focus:ring-[rgba(64,158,255,0.25)]"
                               value={quickSel}
-                              onChange={(e) => void onQuickReplyPick(Number(e.target.value))}
+                              onChange={(e) => onQuickReplyPick(Number(e.target.value))}
                             >
-                              <option value={0}>{quickReplyMsg.data.options[0] || t('quick_reply_label')}</option>
-                              {quickReplyMsg.data.options.slice(1).map((opt, i) => (
+                              <option value={0}>{t('quick_reply_select')}</option>
+                              {quickOptions.map((opt, i) => (
                                 <option key={`${i + 1}-${opt}`} value={i + 1}>
                                   {opt}
                                 </option>
                               ))}
                             </select>
-                          )}
+                          </div>
                           {/* 快捷回复输入（min-h 5rem 圆角 4px，聚焦蓝环） */}
                           <textarea
                             id="quick_reply_text"
@@ -1251,9 +1401,24 @@ export function ThreadPage() {
                             value={quick}
                             onChange={(e) => setQuick(e.target.value)}
                           />
-                          <Turnstile key={quickNonce} onToken={setQuickTs} />
+                          <Turnstile key={quickNonce} onToken={setQuickTs} onStatus={setQuickTsStatus} />
                           {quickErr && <p className="mt-1 text-xs text-destructive">{quickErr}</p>}
-                          {draftAt > 0 && <p className="mt-1 text-xs text-lt-grey">{t('draft_restored')}</p>}
+                          {draftAt > 0 && (
+                            <p className="mt-1 text-xs text-lt-grey">
+                              {t('draft_restored')}
+                              {me && (
+                                <DraftHistorySelect
+                                  items={draftHistory}
+                                  onPick={(h) => {
+                                    applyReplyDraft(parseHistoryDraft<Omit<ReplyDraft, 'savedAt'>>(h.payload, h.savedAt));
+                                  }}
+                                />
+                              )}
+                            </p>
+                          )}
+                          {draftConflict && (
+                            <p className="mt-1 text-xs text-destructive">{t('operation_failed')} · {t('draft_autosaved')}</p>
+                          )}
                           <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
                             <button
                               type="button"
@@ -1291,6 +1456,9 @@ export function ThreadPage() {
 
           {/* ============ 上一篇/下一篇（thread_postlist_before 位，light.preNextThread 开启时）============ */}
           {light.preNextThread && d && <PrevNextCards prev={d.prev ?? null} next={d.next ?? null} />}
+
+          {/* ============ C3 同系列导航（按标签命中，独立 displayed）============ */}
+          {light.enabled && d && <SeriesCard items={d.series ?? []} />}
 
           {/* ============ 热门回复（thread_postlist_before 位，仅第 1 页）============ */}
           {light.hotLikePost && page === 1 && hotPosts.data && hotPosts.data.list.length > 0 && (
@@ -1367,7 +1535,7 @@ export function ThreadPage() {
             <>
               <section className="zh-card mb-4 overflow-hidden">
                 {/* .index-siteInfo-bg：80px 背景图（bg-0.webp，cover/center） */}
-                <div className="h-[80px] w-full bg-[url(/theme-light/bg-0.webp)] bg-cover bg-center" />
+                <div className="h-[80px] w-full bg-cover bg-center" style={{ backgroundImage: themedBg('/theme-light/bg-0.webp') }} />
                 <div className="relative -mt-[25px] px-4 pb-4 text-center">
                   <div className="flex flex-col items-center">
                     <Link to={`/user/${th.uid}`} aria-label={th.username}>
@@ -1571,8 +1739,8 @@ export function ThreadPage() {
                   {t('quantity')} {paylist.data.count} · {t('amount_label')} {paylistAmount(t, paylist.data)}
                 </span>
               </div>
-              <div className="max-h-[55vh] overflow-y-auto">
-                <table className="w-full border-collapse text-sm">
+              <div className="max-h-[55vh] overflow-auto">
+                <table className="w-full min-w-[420px] border-collapse text-sm">
                   <thead>
                     <tr className="bg-lt-soft text-xs text-lt-grey">
                       <th className="w-[45%] px-3 py-2 text-left font-medium">{t('time_label')}</th>
@@ -1664,7 +1832,7 @@ export function ThreadPage() {
               <div className="flex items-start gap-2.5 border-b border-zh-line pb-3">
                 <Link to={`/user/${replyHead.uid}`} aria-label={replyHead.username} onClick={() => setRepliesPid(null)} className="shrink-0">
                   {replyHead.avatar_auto ? (
-                    <img src={replyHead.avatar_auto} alt={replyHead.username} className="size-10 rounded-full object-cover" />
+                    <img loading="lazy" decoding="async" src={replyHead.avatar_auto} alt={replyHead.username} className="size-10 rounded-full object-cover" />
                   ) : (
                     <Avatar uid={replyHead.uid} avatar={replyHead.avatar} username={replyHead.username} size={3} />
                   )}
@@ -1702,7 +1870,7 @@ export function ThreadPage() {
                     <>
                       <Link to={`/user/${x.uid}`} aria-label={x.username} onClick={() => setRepliesPid(null)} className="shrink-0">
                         {x.avatar_auto ? (
-                          <img src={x.avatar_auto} alt={x.username} className="size-10 rounded-full object-cover" />
+                          <img loading="lazy" decoding="async" src={x.avatar_auto} alt={x.username} className="size-10 rounded-full object-cover" />
                         ) : (
                           <Avatar uid={x.uid} avatar={x.avatar} username={x.username} size={3} />
                         )}
@@ -1747,7 +1915,7 @@ export function ThreadPage() {
           )}
         </Modal>
       )}
-      <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
+      <Lightbox src={lightbox?.src ?? null} alt={lightbox?.alt} onClose={() => setLightbox(null)} />
     </>
   );
 }

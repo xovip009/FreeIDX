@@ -1,14 +1,19 @@
 /**
  * core/auth（T2-1，§8.4）：PasswordHasher 接口（算法可换）+ PBKDF2-SHA256 主实现
  * + 存量 `md5(前端md5(明文)+salt)` 兼容校验 + 待升级标记。
- * 铁律：登录请求内不做重算（2× CPU 陷阱）——verify 只判格式并回报 upgradeNeeded，
- * 重哈希发生在改密（低频、本就单次哈希）或迁移任务；接口含 iterations 参数，调参不动业务代码。
+ * 铁律：verify 只判格式并回报 upgradeNeeded；重哈希只在「口令已校验通过」之后发生一次
+ * （A6(b) 登录升级 / 改密），避免错误口令也付 2× CPU。接口含 iterations 参数，调参不动业务代码。
  * 入参口令均为前端预哈希串（存量数据迁移期保留）。
  */
 import { md5Hex } from '@freeidx/shared';
 
-/** S1 spike 本机标定：2 万次 ≈2.7ms（≤8ms 目标 3 倍余量，抗 workerd 波动）；远端复核后再上调 */
-export const PBKDF2_ITERATIONS = 20_000;
+/**
+ * A6(a)：迭代数上调（原 20_000 ≈8ms，对离线爆破墙太弱）。
+ * 本机 Node WebCrypto 实测中位数：210k≈92ms / 310k≈153ms / 600k≈237ms（并发尖峰 380ms+）。
+ * 取 210k：约 11× 原成本，仍显著低于 600k 的慢路径；登录只付一次 verify，legacy 账号
+ * 校验通过后才再多付一次 hash（一次性升级），不会让正常登录体感劣化到秒级。
+ */
+export const PBKDF2_ITERATIONS = 210_000;
 const KEY_LEN_BITS = 256;
 
 interface PasswordHasher {
@@ -102,7 +107,7 @@ export async function hashPassword(clientPassword: string, iterations = PBKDF2_I
 
 /**
  * 统一校验：按 stored 自动选链路。
- * md5 旧格式命中 → ok 且 upgradeNeeded=true（本请求内不重算，§8.4 陷阱对策）。
+ * md5 旧格式命中 → ok 且 upgradeNeeded=true；消费端在口令校验通过后才重算（见 modules/auth/routes.ts）。
  */
 export async function verifyClientPassword(
   clientPassword: string,

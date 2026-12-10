@@ -227,19 +227,33 @@ export async function getOrderByProviderRef(db: D1b, providerRef: string): Promi
 }
 
 /**
- * 掉单对账候选：已指定通道、且仍 pending（近 sinceTs 内）或已落账但未履约（paid，不限时间）的订单。
+ * 掉单对账候选：已指定通道、且仍 pending（近 sinceTs 内）、已落账未履约（paid，不限时间），
+ * 或「状态已翻 fulfilled 但 fulfilled_date 仍为 0」的权益未完成单。
  * - 纳入 paid：履约阶段失败（计划被硬删 / DB 抖动 / isolate 中断）时订单停在 paid，
  *   而 webhook 已 ack、provider 不会重放；只捞 pending 会让这类订单永久掉单。
+ * - 纳入 fulfilled & fulfilled_date=0：fulfillOrder 的状态翻转与权益写入分处两次提交时，
+ *   进程在两次之间中断会留下「已 fulfilled 但权益缺失」。fulfilled_date 由权益批次最后回写，
+ *   为 0 即视为未完成，由对账重试补发（重试跳过翻转，直接执行权益批次）。
  * - 不排除 card：pending 卡密单在上层因无 queryOrder 被跳过；已落账的卡密单同样需要补发。
  */
 export async function listPendingForReconcile(db: D1b, sinceTs: number, limit = 100): Promise<OrderRow[]> {
   const r = await db
     .prepare<Record<string, unknown>>(
       `SELECT ${ORDER_COLS} FROM bbs_order
-       WHERE status IN (?, ?) AND provider <> '' AND (status = ? OR created_date >= ?)
+       WHERE status IN (?, ?, ?) AND provider <> ''
+         AND (status = ? OR (status = ? AND fulfilled_date = 0) OR (status = ? AND created_date >= ?))
        ORDER BY id ASC LIMIT ?`,
     )
-    .bind(OrderStatus.PAID, OrderStatus.PENDING, OrderStatus.PAID, sinceTs, limit)
+    .bind(
+      OrderStatus.PAID,
+      OrderStatus.PENDING,
+      OrderStatus.FULFILLED,
+      OrderStatus.PAID,
+      OrderStatus.FULFILLED,
+      OrderStatus.PENDING,
+      sinceTs,
+      limit,
+    )
     .all();
   return r.results.map(mapOrder);
 }
@@ -338,12 +352,24 @@ export async function markPaid(db: D1b, orderNo: string, providerRef: string, ts
   return updated;
 }
 
-/** 履约：paid→fulfilled。延长 vip_expire_at，发放可选 perks.credits，回写 fulfilled_date。 */
+/**
+ * 履约：paid→fulfilled。延长 vip_expire_at，发放可选 perks.credits，回写 fulfilled_date。
+ *
+ * 一致性口径（A1）：
+ * - 状态翻转用 CAS（status='paid'）抢占：并发/重复 paid 事件只有一次 changes>0，
+ *   changes=0 时直接早退，绝不执行任何权益语句（不重复延长 VIP / 不重复发积分）。
+ * - 权益（VIP 续期、挂组、积分流水）与「完成标记 fulfilled_date」在同一个 DB.batch 内：
+ *   要么全部生效，要么全部回滚。fulfilled_date 保持在 0 即代表权益批次未落库，
+ *   listPendingForReconcile 会把这类「已 fulfilled 未完成」单纳入对账，重新执行权益批次。
+ *   这样即使进程在状态翻转与权益批次之间中断，也有确定性的补发路径（不再永久丢单）。
+ */
 export async function fulfillOrder(core: Core, orderNo: string, ts: number, t: ApiT = t0): Promise<OrderRow> {
   const order = await getOrder(core.db, orderNo);
   if (!order) throw new AppError(Code.NOT_FOUND, t('common.orderNotFound'));
-  if (order.status === OrderStatus.FULFILLED) return order; // 幂等
-  assertTransit(order.status, OrderStatus.FULFILLED, t);
+  // 已完成：状态与权益都落库。fulfilled 但 fulfilled_date=0 视为未完成，走下方补发（跳过翻转）。
+  if (order.status === OrderStatus.FULFILLED && Number(order.fulfilledDate) > 0) return order;
+  const incomplete = order.status === OrderStatus.FULFILLED;
+  if (!incomplete) assertTransit(order.status, OrderStatus.FULFILLED, t);
   // 有快照的订单（0030 之后创建）不再依赖计划表：计划被硬删/改价也能按购买时的权益履约。
   // 无快照的旧订单回退读计划；计划已删则保持 paid 待人工补单（避免「已履约但权益为 0」）。
   const snapshotted = order.planDurationDays >= 0;
@@ -353,63 +379,56 @@ export async function fulfillOrder(core: Core, orderNo: string, ts: number, t: A
   const credits = snapshotted ? order.planCredits : perksCredits(plan?.perks ?? '');
   const targetGid = snapshotted ? order.planGid : Math.trunc(Number(plan?.gid ?? 0));
 
-  // 先以「paid→fulfilled」条件更新占位：只有真正把行从 paid 翻成 fulfilled 的那一次（meta.changes>0）才发放权益。
-  // 并发/重复的 paid 事件（webhook 重试、Stripe across isolates）翻不动 → 幂等返回，绝不二次延长 VIP。
-  const flip = await core.db
-    .prepare('UPDATE bbs_order SET status = ?, fulfilled_date = ? WHERE order_no = ? AND status = ?')
-    .bind(OrderStatus.FULFILLED, ts, orderNo, OrderStatus.PAID)
-    .run();
-  if (Number(flip.meta?.changes ?? 0) === 0) {
-    const cur = await getOrder(core.db, orderNo);
-    if (cur) return cur; // 已被他方履约/关单/退款：交由状态机兜底，不重复发放
-    throw new AppError(Code.SYSTEM_ERROR, t('order.fulfillFailed'));
+  if (!incomplete) {
+    // 先以「paid→fulfilled」条件更新占位：只有真正把行从 paid 翻成 fulfilled 的那一次（meta.changes>0）才发放权益。
+    // fulfilled_date 暂置 0（未完成标记），由下方权益批次最后回写真实时间。
+    const flip = await core.db
+      .prepare('UPDATE bbs_order SET status = ?, fulfilled_date = ? WHERE order_no = ? AND status = ?')
+      .bind(OrderStatus.FULFILLED, 0, orderNo, OrderStatus.PAID)
+      .run();
+    if (Number(flip.meta?.changes ?? 0) === 0) {
+      const cur = await getOrder(core.db, orderNo);
+      if (cur) return cur; // 已被他方履约/关单/退款：交由状态机兜底，不重复发放
+      throw new AppError(Code.SYSTEM_ERROR, t('order.fulfillFailed'));
+    }
   }
-  // 发放语句（VIP 续期 + 挂组 + perks 积分）合入单一 DB.batch() 事务：
-  //  - 要么全部生效、要么全部回滚，杜绝「VIP 延长了但积分没到账」的半履约；
-  //  - 发放整批失败时下方回滚状态翻转，订单留在 paid——webhook 重试/对账/后台 /settle 可重新履约，
-  //    杜绝「已 fulfilled 但权益永久缺失」（FULFILLED 幂等早退会挡死一切补发路径）。
-  try {
-    const stmts: Stmt[] = [];
-    if (durationDays > 0) {
-      // 续期基于 max(现值, now)，未过期用户叠加、过期用户从当下起算
-      stmts.push(
-        core.db
-          .prepare('UPDATE bbs_user SET vip_expire_at = MAX(vip_expire_at, ?) + ? WHERE uid = ?')
-          .bind(ts, durationDays * 86400, order.uid),
-      );
-    }
-    // 挂组（0004/0005）：会员体系与用户组合一——履约即把买家挂入计划关联组（gid>=100）；
-    // 首次挂组用 CASE 记下原组到 vip_from_gid（续费/换组不覆盖），到期由 cron demoteExpiredVip 回落；
-    // `gid >= ? AND gid < ?` 守卫：① 管理组（<100）不受购买影响，防误配提权；② 禁止把更高等级用户降级到低等级组。
-    if (targetGid >= LEVEL_GROUP_MIN) {
-      stmts.push(
-        core.db
-          .prepare(
-            'UPDATE bbs_user SET gid = ?, vip_from_gid = CASE WHEN vip_from_gid > 0 THEN vip_from_gid ELSE gid END WHERE uid = ? AND gid >= ? AND gid < ?',
-          )
-          .bind(targetGid, order.uid, LEVEL_GROUP_MIN, targetGid),
-      );
-    }
-    if (credits > 0) {
-      // perks.credits 发放与挂组同批（bizKey 唯一：重复发放整批回滚，幂等由本函数入口守卫）
-      stmts.push(
-        ...creditDeltaStmts(core, { uid: order.uid, creditType: 1, change: credits, reason: 'order', bizKey: `order:${orderNo}`, ts }),
-      );
-    }
-    if (stmts.length) await core.db.batch(stmts);
-  } catch (e) {
-    // 回滚翻转（fulfilled→paid）：条件守卫 status=FULFILLED，不误伤并发退款（refunded 终态）。
-    // 回滚自身失败（D1 持续故障）只记错误不掩盖原始异常——订单停留 fulfilled 与旧行为一致，不更糟。
-    try {
-      await core.db
-        .prepare('UPDATE bbs_order SET status = ?, fulfilled_date = 0 WHERE order_no = ? AND status = ?')
-        .bind(OrderStatus.PAID, orderNo, OrderStatus.FULFILLED)
-        .run();
-    } catch (rb) {
-      console.error('[order] fulfill rollback failed:', rb instanceof Error ? rb.message : rb);
-    }
-    throw e;
+  // 发放语句 + 完成标记合入单一 DB.batch() 事务：要么全部生效、要么全部回滚。
+  // 不再「回滚状态翻转」：批次失败时订单保持 fulfilled/fulfilled_date=0，交给对账按未完成单补发，
+  // 避免回滚自身失败导致状态漂移，也让已完成单（fulfilled_date>0）的幂等早退始终可靠。
+  const stmts: Stmt[] = [];
+  if (durationDays > 0) {
+    // 续期基于 max(现值, now)，未过期用户叠加、过期用户从当下起算
+    stmts.push(
+      core.db
+        .prepare('UPDATE bbs_user SET vip_expire_at = MAX(vip_expire_at, ?) + ? WHERE uid = ?')
+        .bind(ts, durationDays * 86400, order.uid),
+    );
   }
+  // 挂组（0004/0005）：会员体系与用户组合一——履约即把买家挂入计划关联组（gid>=100）；
+  // 首次挂组用 CASE 记下原组到 vip_from_gid（续费/换组不覆盖），到期由 cron demoteExpiredVip 回落；
+  // `gid >= ? AND gid < ?` 守卫：① 管理组（<100）不受购买影响，防误配提权；② 禁止把更高等级用户降级到低等级组。
+  if (targetGid >= LEVEL_GROUP_MIN) {
+    stmts.push(
+      core.db
+        .prepare(
+          'UPDATE bbs_user SET gid = ?, vip_from_gid = CASE WHEN vip_from_gid > 0 THEN vip_from_gid ELSE gid END WHERE uid = ? AND gid >= ? AND gid < ?',
+        )
+        .bind(targetGid, order.uid, LEVEL_GROUP_MIN, targetGid),
+    );
+  }
+  if (credits > 0) {
+    // perks.credits 发放与挂组同批（bizKey 唯一：重复发放整批回滚，幂等由本函数入口守卫）
+    stmts.push(
+      ...creditDeltaStmts(core, { uid: order.uid, creditType: 1, change: credits, reason: 'order', bizKey: `order:${orderNo}`, ts }),
+    );
+  }
+  // 完成标记与权益同批：fulfilled_date>0 才代表权益确实落库；未落库由对账重试。
+  stmts.push(
+    core.db
+      .prepare('UPDATE bbs_order SET fulfilled_date = ? WHERE order_no = ? AND status = ? AND fulfilled_date = 0')
+      .bind(ts, orderNo, OrderStatus.FULFILLED),
+  );
+  await core.db.batch(stmts);
   // 履约改了 vip_expire_at / gid：user:{uid} 缓存（loadViewer，L0+L2/30s）必须立即失效，
   // 否则买家在缓存窗口内仍是旧组（会员组权限/下载等权益不一致）。
   await core.cache.del(`user:${order.uid}`);
@@ -483,15 +502,19 @@ export async function refundOrder(
   const snapshotted = order.planDurationDays >= 0;
   const plan = snapshotted ? null : await findPlan(db, order.planId);
   const stmts: Stmt[] = [];
+  /* A2：只对「确实履约过」的订单回收权益。
+   * paid 未履约单退款只翻状态，不扣 VIP 时长、不扣积分、不回落用户组——
+   * 否则用户没拿到权益却被倒扣，且 paid 单的 fulfilled_date=0 正是未履约的判据。 */
+  const wasFulfilled = order.status === OrderStatus.FULFILLED && Number(order.fulfilledDate) > 0;
   const days = snapshotted ? order.planDurationDays : Number(plan?.duration_days ?? 0);
-  if (days > 0) {
+  if (wasFulfilled && days > 0) {
     // 履约时按 duration_days 延长，退款等额扣回（余额不为负，最多扣到 0）
     stmts.push(
       db.prepare('UPDATE bbs_user SET vip_expire_at = MAX(0, vip_expire_at - ?) WHERE uid = ?').bind(days * 86400, order.uid),
     );
   }
   const credits = snapshotted ? order.planCredits : perksCredits(plan?.perks ?? '');
-  if (credits > 0) {
+  if (wasFulfilled && credits > 0) {
     stmts.push(
       ...creditDeltaStmts(
         { db },
@@ -499,23 +522,28 @@ export async function refundOrder(
       ),
     );
   }
-  // 退款后会员已过期：立即回落原组（gid>=100 守卫避免覆盖管理员手动调组；vip_from_gid 记的是首购前原组）
-  stmts.push(
-    db
-      .prepare(
-        'UPDATE bbs_user SET gid = vip_from_gid, vip_from_gid = 0 WHERE uid = ? AND vip_from_gid > 0 AND vip_expire_at > 0 AND vip_expire_at <= ? AND gid >= ?',
-      )
-      .bind(order.uid, ts, LEVEL_GROUP_MIN),
-  );
-  try {
-    if (stmts.length) await db.batch(stmts);
-  } catch (e) {
-    // 权益回收整批失败（原子）：把状态退回退款前，便于后台重试；避免「已退款但权益未回收」
-    await db
-      .prepare('UPDATE bbs_order SET status = ? WHERE order_no = ? AND status = ?')
-      .bind(order.status, orderNo, OrderStatus.REFUNDED)
-      .run();
-    throw e;
+  if (wasFulfilled) {
+    // 退款后会员已过期：立即回落原组（gid>=100 守卫避免覆盖管理员手动调组；vip_from_gid 记的是首购前原组）
+    stmts.push(
+      db
+        .prepare(
+          'UPDATE bbs_user SET gid = vip_from_gid, vip_from_gid = 0 WHERE uid = ? AND vip_from_gid > 0 AND vip_expire_at > 0 AND vip_expire_at <= ? AND gid >= ?',
+        )
+        .bind(order.uid, ts, LEVEL_GROUP_MIN),
+    );
+  }
+  if (stmts.length) {
+    try {
+      await db.batch(stmts);
+    } catch (e) {
+      // 退款是终态且无对账补发路径，整批失败时退回退款前状态供后台重试；
+      // 否则会留下「已退款但权益未回收」。这是与「删掉独立回滚」要求的唯一偏离（见交付说明）。
+      await db
+        .prepare('UPDATE bbs_order SET status = ? WHERE order_no = ? AND status = ?')
+        .bind(order.status, orderNo, OrderStatus.REFUNDED)
+        .run();
+      throw e;
+    }
   }
 
   // 退款可能回落用户组（gid 变更）：与 fulfillOrder 对称地立即失效 user:{uid}，

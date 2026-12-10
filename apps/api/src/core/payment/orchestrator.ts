@@ -171,8 +171,10 @@ export async function reconcilePending(
   const report: ReconcileReport = { scanned: orders.length, recovered: 0, failed: 0 };
   for (const o of orders) {
     // 已落账未履约：无需再问 provider（webhook 已 ack，重放不会来），直接补发权益。
-    // 失败只记日志并保留 paid，下一轮继续重试，绝不中断整轮对账。
-    if (o.status === OrderStatus.PAID) {
+    // 已 fulfilled 但 fulfilled_date=0（状态已翻、权益批次未落库）走同一补发路径：
+    // fulfillOrder 会跳过状态翻转，只重放权益批次并以 fulfilled_date 标记完成。
+    // 失败只记日志并保留原状态，下一轮继续重试，绝不中断整轮对账。
+    if (o.status === OrderStatus.PAID || o.status === OrderStatus.FULFILLED) {
       try {
         await fulfillOrder(core, o.orderNo, now);
         report.recovered++;
@@ -326,6 +328,14 @@ interface RefundFlowResult {
   order?: OrderRow;
 }
 
+/**
+ * 退款在途占位 TTL（秒）：覆盖一次通道退款 + 本地回写的最大耗时。
+ * 占位放缓存而非 provider_ref：provider_ref 是 webhook 反查/会话复用的外部标识，写 refund: 前缀
+ * 会污染反查语义；缓存键按订单号隔离，L0+L2 双层的 TTL 窗口足以挡住同 isolate 并发与重复提交，
+ * 跨 isolate 的通道重复退款由 Stripe Idempotency-Key / PayPal PayPal-Request-Id 兜底。
+ */
+const REFUND_CLAIM_TTL = 120;
+
 /** 后台退款编排（§15.1）：通道 refund 成功（或无通道退款能力）才回写状态机 refunded。 */
 export async function issueRefund(
   core: { db: D1b; cache: Cache },
@@ -336,12 +346,54 @@ export async function issueRefund(
 ): Promise<RefundFlowResult> {
   const order = await getOrder(core.db, orderNo);
   if (!order) return { ok: false, reason: 'common.orderNotFound' };
-  const provider = getProvider(order.provider);
-  const cfg = provider ? await resolveProviderConfig(core.cache, core.db, env, order.provider) : {};
-  if (provider?.refund) {
-    const r = await provider.refund(order, cfg);
-    if (!r.ok) return { ok: false, reason: r.reason ?? 'order.providerRefundFailed' };
+  // 终态幂等：已退款单直接成功，绝不再次调用通道（重复退款 = 重复扣回权益/重复发起退款）。
+  if (order.status === OrderStatus.REFUNDED) return { ok: true, order };
+  // 只有 paid/fulfilled 可退：pending/closed 单退通道会把未收款的单推进终态并误扣权益。
+  if (order.status !== OrderStatus.PAID && order.status !== OrderStatus.FULFILLED) {
+    return { ok: false, reason: 'order.refundDenied' };
   }
-  const updated = await refundOrder(core.db, orderNo, ts, t, core.cache);
-  return { ok: true, order: updated };
+
+  const claimKey = `refund:claim:${orderNo}`;
+  const inFlight = await core.cache.get<{ token: string }>(claimKey);
+  if (inFlight) {
+    // 并发/重复提交：在途请求尚未完成，绝不重复调用通道；返回明确失败让调用方知悉。
+    console.error(`[payment] refund already in flight order=${orderNo}`);
+    return { ok: false, reason: 'order.refundDenied' };
+  }
+  const token = `${ts}:${Math.random().toString(36).slice(2, 10)}`;
+  await core.cache.set(claimKey, { token, ts }, REFUND_CLAIM_TTL);
+  const release = async (): Promise<void> => {
+    const cur = await core.cache.get<{ token: string }>(claimKey);
+    if (cur?.token === token) await core.cache.del(claimKey);
+  };
+
+  try {
+    const provider = getProvider(order.provider);
+    const cfg = provider ? await resolveProviderConfig(core.cache, core.db, env, order.provider) : {};
+    if (provider?.refund) {
+      const r = await provider.refund(order, cfg);
+      // 通道明确拒绝：尚未发生退款，释放占位允许用户修正后重试。
+      if (!r.ok) {
+        await release();
+        return { ok: false, reason: r.reason ?? 'order.providerRefundFailed' };
+      }
+    }
+    let updated: OrderRow;
+    try {
+      updated = await refundOrder(core.db, orderNo, ts, t, core.cache);
+    } catch (e) {
+      // 通道已退款但本地回写失败：绝不静默吞掉，也不释放占位（TTL 内重试会被挡住，避免二次通道退款）；
+      // 日志留痕供运维补单，TTL 到期后可凭通道幂等键安全重试同一笔退款。
+      console.error(
+        `[payment] refund state write failed after provider success order=${orderNo}: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return { ok: false, reason: 'order.statusUpdateFailed' };
+    }
+    await core.cache.del(claimKey);
+    return { ok: true, order: updated };
+  } catch (e) {
+    // 通道异常/配置失败（未确认退款）：释放占位，允许重试。
+    await release();
+    throw e;
+  }
 }

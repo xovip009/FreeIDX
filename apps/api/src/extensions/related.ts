@@ -14,7 +14,7 @@
  * 列表数据由 GET /api/related-threads?tid=（modules/plugins/routes.ts，isEnabled 门控）提供。
  */
 import type { ExtSchema } from '@freeidx/shared';
-import { RunLevel } from '@freeidx/shared';
+import { RunLevel, relatedSimilarities } from '@freeidx/shared';
 import type { ExtensionApi, ExtensionModule } from '../core/extensions/registry';
 import { loadSetting } from '../core/loaders';
 import { loadExtConfig } from '../core/ext-store';
@@ -374,6 +374,8 @@ export interface RelatedQueryOpts {
   tid: number;
   fid: number;
   uid: number;
+  /** 当前主题标题（C4 内容相似度查询文本的一部分） */
+  subject: string;
   /** 当前主题标签（已按 ≤4 截断） */
   tags: string[];
   /** 当前访问者组可读的版块 fid 集合（权限下推） */
@@ -430,6 +432,9 @@ export async function queryRelatedThreads(db: D1b, opts: RelatedQueryOpts): Prom
   // fallback=1：不按规则过滤，仅靠 score 把命中项排在前面（score=0 的全站内容在后补齐）
   const match = !cfg.fallback && matchParts.length ? ` AND (${matchParts.join(' OR ')})` : '';
   const order = cfg.orderby;
+  /* C4：fallback=1（全站补齐）时多取一批候选，给内容相似度重排留出选择空间；
+     命中项本来就排在前面，扩大候选池不影响它们的排序口径。非 fallback 保持原 limit。 */
+  const poolLimit = cfg.fallback ? Math.min(cfg.limit * 5, 40) : cfg.limit;
   const sql =
     `SELECT tid,fid,uid,username,subject,posts,views,create_date,last_date,content_buy,tags,${score} AS score` +
     ` FROM bbs_thread WHERE tid <> ? AND fid IN (${ph})${okCond}${daysCond}${paidCond}${match}` +
@@ -441,12 +446,12 @@ export async function queryRelatedThreads(db: D1b, opts: RelatedQueryOpts): Prom
     ...okParams,
     ...daysParams,
     ...(match ? whereParams : []),
-    cfg.limit,
+    poolLimit,
   ];
   const r = await db.prepare<RelatedRow & { score: number }>(sql).bind(...bindParams).all();
 
   const rules = cfg.rules;
-  return r.results.map((row) => {
+  const mapped = r.results.map((row) => {
     const tags = String(row.tags ?? '');
     const reasons: RelatedRule[] = [];
     if (rules.includes('tags') && opts.tags.some((tag) => tags.split(',').includes(tag))) reasons.push('tags');
@@ -462,8 +467,46 @@ export async function queryRelatedThreads(db: D1b, opts: RelatedQueryOpts): Prom
       createDate: Number(row.create_date),
       lastDate: Number(row.last_date),
       reasons,
+      score: Number(row.score ?? 0),
+      tags: String(row.tags ?? ''),
     };
   });
+
+  /* C4 内容相似度重排：只对 score=0 的全站补齐段生效，规则命中项（score>0）顺序与语义完全不变。
+     query 文本 = 当前帖标题 + 标签；候选文本 = 候选标题 + 标签；标题权重更高（重复一次）。
+     相似度相同则沿用 SQL 的 orderby 顺序（稳定排序），最后统一截回 limit 条。 */
+  /* 非补齐场景（fallback=0 或候选本就不超 limit）：无需重排，直接截回并去掉内部 score 字段 */
+  /** 内部工作字段：下划线开头，返回前统一剥离，绝不下发前端 */
+  type WorkItem = RelatedItem & { score: number; tags: string; _sim?: number };
+  const toPublic = (m: WorkItem): RelatedItem => ({
+    tid: m.tid,
+    fid: m.fid,
+    subject: m.subject,
+    username: m.username,
+    posts: m.posts,
+    views: m.views,
+    createDate: m.createDate,
+    lastDate: m.lastDate,
+    reasons: m.reasons,
+  });
+
+  /* 非补齐场景（fallback=0 或候选本就不超 limit）：无需重排，直接截回并剥离内部字段 */
+  if (!cfg.fallback || mapped.length <= cfg.limit) {
+    return (mapped as WorkItem[]).slice(0, cfg.limit).map(toPublic);
+  }
+  const work = mapped as WorkItem[];
+  const hit = work.filter((m) => m.score > 0);
+  const fill = work.filter((m) => m.score === 0);
+  if (fill.length > 0) {
+    const queryText = `${opts.subject} ${opts.subject} ${opts.tags.join(' ')}`;
+    const sims = relatedSimilarities(queryText, fill.map((f) => `${f.subject} ${f.subject} ${f.tags}`));
+    fill.forEach((f, i) => {
+      f._sim = sims[i] ?? 0;
+    });
+    // 相似度相同则保持 SQL 原顺序（稳定排序，V8 Array#sort 稳定）
+    fill.sort((a, b) => (b._sim ?? 0) - (a._sim ?? 0));
+  }
+  return [...hit, ...fill].slice(0, cfg.limit).map(toPublic);
 }
 
 export const relatedPlugin: ExtensionModule = {

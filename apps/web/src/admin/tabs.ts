@@ -18,6 +18,8 @@ export const USER_TABS: TabItem[] = [
   { k: 'banned', to: '/admin/banned', textKey: 'ban_manage', fallback: 'Blacklist' },
   { k: 'group', to: '/admin/groups', textKey: 'admin_user_group', fallback: 'User Groups' },
   { k: 'create', to: '/admin/users/new', textKey: 'admin_user_create', fallback: 'Create User' },
+  /* B3 后台角色授权：挂在用户分组，授权版主/运营可进后台对应作用域 */
+  { k: 'staff', to: '/admin/staff', textKey: 'admin_staff_title', fallback: 'Staff Roles' },
 ];
 
 /** base + email 两档；email 档为「邮箱设置」（§11.3，HTTP 邮件 API 账号池：Resend / SendGrid / Brevo / 自定义） */
@@ -46,6 +48,22 @@ export const OTHER_TABS: TabItem[] = [
   { k: 'slow', to: '/admin/slow-queries', textKey: 'admin_slow_queries', fallback: 'Slow Queries' },
   /* 数据导出（M1）：用户/主题/回帖 → CSV/JSON 下载，挂在「其他」菜单下 */
   { k: 'export', to: '/admin/export', textKey: 'admin_export', fallback: 'Data Export' },
+  /* E1 备份/恢复：wrangler 命令展示与复制（Worker 内无法直接导出整库） */
+  { k: 'backup', to: '/admin/backup', textKey: 'admin_backup_title', fallback: 'Backup' },
+  /* 内容治理（B3）：举报处理队列 + 敏感词维护，挂在「其他」菜单下 */
+  { k: 'moderation', to: '/admin/moderation', textKey: 'admin_moderation', fallback: 'Moderation' },
+  { k: 'staff', to: '/admin/staff', textKey: 'admin_staff_title', fallback: 'Staff Roles' },
+  { k: 'workbench', to: '/admin/workbench', textKey: 'admin_workbench_title', fallback: 'Workbench' },
+  /* A1 访问统计看板：PV/UV 曲线 + 热门页面 TOP10 */
+  { k: 'stats', to: '/admin/stats', textKey: 'admin_stats_title', fallback: 'Visit Stats' },
+  /* B2 前端性能看板：JS 错误 + 核心网页指标 */
+  { k: 'perf', to: '/admin/perf', textKey: 'admin_perf_title', fallback: 'Performance' },
+  /* D1 配置搜索：按名称/键名搜到插件配置项 */
+  { k: 'cfgSearch', to: '/admin/config-search', textKey: 'admin_cfg_search_title', fallback: 'Config Search' },
+  /* D2 配置变更审计：谁改了什么配置 */
+  { k: 'cfgAudit', to: '/admin/config-audit', textKey: 'admin_cfg_audit_title', fallback: 'Config Audit' },
+  /* D3 高风险操作审计（删/作废/退款/清空） */
+  { k: 'actionAudit', to: '/admin/action-audit', textKey: 'admin_action_audit_title', fallback: 'Action Audit' },
 ];
 
 /** 支付管理（§15.4）：VIP 计划 / 订单 / 卡密三档（本项目新增） */
@@ -78,6 +96,8 @@ export const CHECK_TABS: TabItem[] = [
   { k: 'uuser', to: '/admin/check/unapproved-users', textKey: 'tt_check_nav_uuser', fallback: 'Unapproved Users' },
   { k: 'recycle', to: '/admin/check/recycle', textKey: 'tt_check_nav_recycle', fallback: 'Thread Recycle' },
   { k: 'setting', to: '/admin/check/setting', textKey: 'tt_check_setting', fallback: 'Review Settings' },
+  /* B4 统一审核工作台：四条待审队列聚合，处理仍走既有审核页 */
+  { k: 'workbench', to: '/admin/workbench', textKey: 'admin_workbench_title', fallback: 'Workbench' },
 ];
 
 /** 加V认证：等待审核 / 审核通过 / 添加认证 / 设置四档展开为四个子路由同页切换 */

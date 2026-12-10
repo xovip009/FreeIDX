@@ -90,8 +90,8 @@ export function ExportPage() {
         <p className="mb-4 text-sm text-muted">{t('admin_export_hint', '把用户/主题/回帖导出为 CSV 或 JSON。')}</p>
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
-            <label className="mb-1 block text-xs font-medium text-muted">{t('admin_export_users')}</label>
-            <div className="flex flex-wrap gap-2">
+            <label id="export-kind-label" className="mb-1 block text-xs font-medium text-muted">{t('admin_export_users')}</label>
+            <div role="group" aria-labelledby="export-kind-label" className="flex flex-wrap gap-2">
               {KINDS.map((k) => (
                 <Button key={k} size="sm" variant={kind === k ? 'primary' : 'secondary'} onClick={() => setKind(k)}>
                   {k === 'users' ? t('admin_export_users', '用户') : k === 'threads' ? t('admin_export_threads', '主题') : t('admin_export_posts', '回帖')}
@@ -100,8 +100,8 @@ export function ExportPage() {
             </div>
           </div>
           <div>
-            <label className="mb-1 block text-xs font-medium text-muted">{t('admin_export_format', '格式')}</label>
-            <div className="flex flex-wrap gap-2">
+            <label id="export-format-label" className="mb-1 block text-xs font-medium text-muted">{t('admin_export_format', '格式')}</label>
+            <div role="group" aria-labelledby="export-format-label" className="flex flex-wrap gap-2">
               {(['json', 'csv'] as const).map((f) => (
                 <Button key={f} size="sm" variant={fmt === f ? 'primary' : 'secondary'} onClick={() => setFmt(f)}>
                   {f.toUpperCase()}
@@ -111,8 +111,8 @@ export function ExportPage() {
           </div>
           {kind !== 'users' && (
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted">{t('admin_export_fid', '按版块过滤（可选）')}</label>
-              <Select value={String(fid)} onChange={(e) => setFid(Number(e.target.value))} className="w-full">
+              <label htmlFor="export-fid" className="mb-1 block text-xs font-medium text-muted">{t('admin_export_fid', '按版块过滤（可选）')}</label>
+              <Select id="export-fid" value={String(fid)} onChange={(e) => setFid(Number(e.target.value))} className="w-full">
                 {fidOptions.map((o) => (
                   <option key={o.value} value={o.value}>{o.label}</option>
                 ))}

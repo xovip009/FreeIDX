@@ -8,13 +8,15 @@ import { issueAdminToken } from '../src/core/auth/admin';
 const SECRET = 'test-secret';
 const SETTING = JSON.stringify({ runlevel: 5, sitename: 'F', url: 'http://localhost', forum_orderby: 0, update_views_on: 1, upload_max_size: 1048576, lang: 'zh-cn' });
 
-function rulesForUser(uid: number, gid: number, tv: number): SqlRule[] {
+function rulesForUser(uid: number, gid: number, tv: number, roles: { fid: number }[] = []): SqlRule[] {
   return [
     { test: /SELECT v FROM bbs_kv WHERE k = \?/, first: { v: SETTING } },
     { test: /SELECT v FROM bbs_cache/, first: null },
     { test: /REPLACE INTO bbs_cache/, rows: [] },
     { test: /DELETE FROM bbs_cache/, rows: [] },
     { test: /SELECT gid,token_version FROM bbs_user WHERE uid = \?/, first: (p: readonly unknown[]) => (Number(p[0]) === uid ? { gid, token_version: tv } : null) },
+    /* B3 RBAC：非超管再查后台角色；默认无授权记录，维持 403 语义 */
+    { test: /FROM bbs_staff_role/, rows: roles },
   ];
 }
 
@@ -69,5 +71,22 @@ describe('后台守卫 admin_at（T3-3 DoD）', () => {
     const e = env(rulesForUser(1, 1, 0), '');
     const res = await hit(e);
     expect(res.status).toBe(403);
+  });
+
+  it('A1：单版块 staff 不得访问全站路由（setting / refund）', async () => {
+    const e = env(rulesForUser(9, 3, 0, [{ fid: 12 }]));
+    const tok = await issueAdminToken(SECRET, 9, 0);
+    for (const path of ['/api/admin/setting', '/api/admin/orders/A1/refund']) {
+      const res = await app.request(path, { headers: { cookie: `admin_at=${tok}` } }, e as never);
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { code: number }).code).toBe(Code.NO_PERMISSION);
+    }
+  });
+
+  it('A1：fid=0 全站运营可进入全局后台（守卫层放行）', async () => {
+    const e = env(rulesForUser(10, 3, 0, [{ fid: 0 }]));
+    const tok = await issueAdminToken(SECRET, 10, 0);
+    const res = await hit(e, `admin_at=${tok}`);
+    expect(res.status).toBe(404); // 守卫放行，后续无路由 → notFound
   });
 });

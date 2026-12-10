@@ -113,6 +113,9 @@ describe('版务删用户（T3-2）', () => {
     expect(s).toMatch(/DELETE FROM bbs_mythread WHERE uid/);
     expect(s).toMatch(/DELETE FROM bbs_mypost WHERE uid/);
     expect(s).toMatch(/DELETE FROM bbs_attach WHERE uid/);
+    // A3：MCP 令牌/审计随用户真删（token_hash 留库有复用风险）
+    expect(s).toMatch(/DELETE FROM bbs_mcp_token WHERE uid/);
+    expect(s).toMatch(/DELETE FROM bbs_mcp_audit WHERE uid/);
     // 倒排/附件按 tid 维度同清（他人在这批主题内的收藏与上传，漏掉即成孤儿行 / R2 泄漏）
     expect(s).toMatch(/DELETE FROM bbs_mypost WHERE tid IN/);
     expect(s).toMatch(/DELETE FROM bbs_mythread WHERE tid IN/);

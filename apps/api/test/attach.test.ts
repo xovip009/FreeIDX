@@ -6,10 +6,12 @@ import { app } from '../src/index';
 import { Code } from '@freeidx/shared';
 import { fakeAssets, fakeCaches, fakeD1Sql, fakeKv, fakeR2, type SqlRule } from './helpers/fake-d1';
 import { l0Clear } from '../src/core/cache';
-import { fileExt, storageExt, attachType, isAllowedExt, ymDir } from '../src/modules/attach/core';
+import { fileExt, storageExt, attachType, isAllowedExt, ymDir, sniffImageExt, imageExtMatches, looksLikeHtml, isHotlinkBlocked, isValidWideWebp, ATTACH_WIDE_MAX_BYTES } from '../src/modules/attach/core';
 
 const now = () => Math.floor(Date.now() / 1000);
 const b64 = (s: string): string => btoa(s);
+/** 最小合法 PNG 头（签名 + IHDR 长度），满足 sniffImageExt ≥12 字节要求 */
+const PNG_B64 = btoa(String.fromCharCode(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d));
 
 const GROUP_ADMIN = {
   gid: 1, name: '管理员', creditsfrom: 0, creditsto: 0,
@@ -45,6 +47,8 @@ function baseRules(attach = defaultAttach()): SqlRule[] {
     { test: /FROM bbs_session WHERE sid/, first: (p: readonly unknown[]) => ({ uid: Number(p[0]) === 0 ? 0 : 1, last_date: now() }) },
     { test: /FROM bbs_user WHERE uid = \?/, first: () => AUTHOR },
     { test: /SELECT v FROM bbs_kv WHERE k = \?/, first: { v: '{}' } },
+    // D2 配额：上传路径的 SUM(filesize) 与频控写入（频控走 cache，不产生 SQL）
+    { test: /SELECT COALESCE\(SUM\(filesize\),0\) AS used FROM bbs_attach WHERE uid = \?/, first: { used: 0 } },
     { test: /SELECT v FROM bbs_cache/, first: null },
     { test: /REPLACE INTO bbs_cache/, rows: [] },
     { test: /DELETE FROM bbs_cache/, rows: [] },
@@ -97,6 +101,25 @@ describe('附件核心纯函数', () => {
   });
 });
 
+describe('A1 上传魔数校验（纯函数）', () => {
+  const bytes = (s: string): Uint8Array => new TextEncoder().encode(s);
+  it('sniffImageExt 识别 PNG/JPEG/GIF 魔数，非图片返回 null', () => {
+    expect(sniffImageExt(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]))).toBe('png');
+    expect(sniffImageExt(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]))).toBe('jpg');
+    expect(sniffImageExt(bytes('GIF89a0123456'))).toBe('gif');
+    expect(sniffImageExt(bytes('hello world!!'))).toBeNull();
+  });
+  it('imageExtMatches：jpg/jpeg 同义，跨类型不匹配', () => {
+    expect(imageExtMatches('jpg', 'jpeg')).toBe(true);
+    expect(imageExtMatches('png', 'jpg')).toBe(false);
+  });
+  it('looksLikeHtml 命中脚本特征，二进制不误报', () => {
+    expect(looksLikeHtml(bytes('<script>alert(1)</script>'))).toBe(true);
+    expect(looksLikeHtml(bytes('<!DOCTYPE html><html>'))).toBe(true);
+    expect(looksLikeHtml(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))).toBe(false);
+  });
+});
+
 describe('POST /api/attachments（base64）', () => {
   it('未登录 → NOT_LOGIN', async () => {
     const r = makeEnv(baseRules());
@@ -121,7 +144,7 @@ describe('POST /api/attachments（base64）', () => {
     const r = makeEnv(baseRules());
     const res = await app.request('/api/attachments', {
       method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ name: 'a.png', data: b64('hello'), is_image: 1, width: 8, height: 6 }),
+      body: JSON.stringify({ name: 'a.png', data: PNG_B64, is_image: 1, width: 8, height: 6 }),
     }, r.env as never);
     const body = (await res.json()) as { code: number; data: { aid: number; url: string; status: number } };
     expect(body.code).toBe(Code.OK);
@@ -136,12 +159,31 @@ describe('POST /api/attachments（base64）', () => {
     const r = makeEnv(baseRules());
     const res = await app.request('/api/attachments', {
       method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ name: 'evil.php', data: b64('<?php system($_GET[0]);') }),
+      body: JSON.stringify({ name: 'evil.php', data: b64('binary-payload-no-html') }),
     }, r.env as never);
     expect(((await res.json()) as { code: number }).code).toBe(Code.OK);
     const keys = [...r.r2.store.keys()];
     expect(keys.some((k) => /\.php$/.test(k))).toBe(false);
     expect(keys.some((k) => /_php$/.test(k))).toBe(true);
+  });
+
+  it('A1 伪装图片（.png 内容是文本）→ 拒收且不落 R2', async () => {
+    const r = makeEnv(baseRules());
+    const res = await app.request('/api/attachments', {
+      method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ name: 'fake.png', data: b64('hello'), is_image: 1 }),
+    }, r.env as never);
+    expect(((await res.json()) as { code: number }).code).toBe(Code.FORM_FILE_TYPE_NOT_ALLOWED);
+    expect([...r.r2.store.keys()].some((k) => k.startsWith('tmp/'))).toBe(false);
+  });
+
+  it('A1 HTML 伪装（.txt 内容是 script）→ 拒收', async () => {
+    const r = makeEnv(baseRules());
+    const res = await app.request('/api/attachments', {
+      method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ name: 'evil.txt', data: b64('<script>alert(1)</script>') }),
+    }, r.env as never);
+    expect(((await res.json()) as { code: number }).code).toBe(Code.FORM_FILE_TYPE_NOT_ALLOWED);
   });
 });
 
@@ -231,6 +273,18 @@ describe('DELETE /api/attachments/:aid', () => {
     expect(r.r2.store.has('tmp/1_abc.png')).toBe(false);
   });
 
+  /* C1：R2 删除失败时不得先删库行。修复前先删 D1 行，R2 失败后对象仍在、
+   * 直链可下载且无任何行能触发清理——存储泄漏且删除实际未生效。 */
+  it('R2 删除失败 → 报错且 D1 行保留（可重试自愈，不产生孤儿对象）', async () => {
+    const rules = baseRules(defaultAttach({ status: 0, uid: 1, filename: 'tmp/1_abc.png' }));
+    const { db, calls } = fakeD1Sql(rules);
+    const failingR2 = { ...fakeR2(), delete: async () => { throw new Error('R2 unavailable'); } };
+    const env = { DB: db, CACHE: fakeKv(), FILES: failingR2, ASSETS: fakeAssets(), SITE_URL: 'http://localhost' };
+    const res = await app.request('/api/attachments/42', { method: 'DELETE', headers: authHeaders() }, env as never);
+    expect(((await res.json()) as { code: number }).code).not.toBe(Code.OK);
+    expect(calls.some((c) => /DELETE FROM bbs_attach WHERE aid/.test(c.sql))).toBe(false);
+  });
+
   it('正式件非本人非版主 → NO_PERMISSION', async () => {
     const rules = baseRules(defaultAttach({ status: 1, uid: 99 }));
     const g = rules.find((x) => /FROM bbs_group/.test(x.test.source));
@@ -243,7 +297,24 @@ describe('DELETE /api/attachments/:aid', () => {
   });
 });
 
+describe('B2 /files 防盗链判定（纯函数）', () => {
+  it('无 Referer 放行；同源放行；跨站拒绝；SITE_URL 域名放行', () => {
+    expect(isHotlinkBlocked('https://xskjidx.555118.xyz/files/avatar/a.png', null)).toBe(false);
+    expect(isHotlinkBlocked('https://xskjidx.555118.xyz/files/avatar/a.png', 'https://xskjidx.555118.xyz/thread/9')).toBe(false);
+    expect(isHotlinkBlocked('https://xskjidx.555118.xyz/files/avatar/a.png', 'https://evil.example/page')).toBe(true);
+    expect(isHotlinkBlocked('https://xskjidx.555118.xyz/files/avatar/a.png', 'https://blog.example.com/p', 'https://blog.example.com')).toBe(false);
+  });
+});
+
 describe('GET /files/*（流式直链护栏）', () => {
+  it('B2 跨站 Referer → 403，且不读 R2', async () => {
+    const r = makeEnv(baseRules());
+    r.r2.store.set('avatar/000000001/1.png', { data: new Uint8Array([1]), contentType: 'image/png' });
+    const res = await app.request('/files/avatar/000000001/1.png', {
+      headers: { referer: 'https://evil.example/steal' },
+    }, r.env as never);
+    expect(res.status).toBe(403);
+  });
   it('avatar/ 前缀放行 + 长缓存', async () => {
     const r = makeEnv(baseRules());
     r.r2.store.set('avatar/000000001/1.png', { data: new TextEncoder().encode('IMG'), contentType: 'image/png' });
@@ -301,6 +372,31 @@ describe('发帖关联 attachAids（§9.3 无 message 串替换）', () => {
     expect(r.calls.some((c) => /UPDATE bbs_thread SET images = images \+ \?, files = files \+ \?/.test(c.sql))).toBe(true);
     const upd = r.calls.find((c) => /UPDATE bbs_post SET images/.test(c.sql));
     expect(upd?.params).toEqual([1, 1, 100]);
+  });
+
+  /* C2：D1 提交失败时，库里仍是 tmp 旧 key，对象必须还在，重试可自愈。
+   * 修复前先删旧 key，D1 失败后库指向已删对象 → 永久 404。 */
+  it('D1 批量提交失败 → tmp 旧对象保留、新对象清理，附件可重试', async () => {
+    const rules = baseRules();
+    const assoc = rules.find((x) => /SELECT aid,filename,isimage FROM bbs_attach WHERE uid/.test(x.test.source));
+    if (assoc) assoc.rows = [{ aid: 7, filename: 'tmp/1_a.png', isimage: 1 }];
+    rules.unshift(
+      { test: /INSERT INTO bbs_post/, first: { pid: 100 }, rows: [{ pid: 100 }] },
+      { test: /INSERT INTO bbs_thread/, first: { tid: 500 }, rows: [{ tid: 500 }] },
+      { test: /FROM bbs_thread WHERE tid = \?/, first: () => ({ fid: 1, closed: 0, top: 0, subject: '原标题', uid: 1, lastpid: 88 }) },
+      { test: /UPDATE bbs_attach SET filename = \?, status = 1/, rows: [], throws: 'D1 write failed' },
+      { test: /UPDATE bbs_|DELETE FROM bbs_post|DELETE FROM bbs_thread|INSERT INTO bbs_my/, rows: [] },
+    );
+    const r = makeEnv(rules);
+    r.r2.store.set('tmp/1_a.png', { data: new TextEncoder().encode('PNG') });
+    const res = await app.request('/api/threads', {
+      method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ fid: 1, subject: '带附件', message: '<p>x</p>', doctype: 0, attachAids: [7] }),
+    }, r.env as never);
+    expect(((await res.json()) as { code: number }).code).not.toBe(Code.OK);
+    // 旧 key 必须还在（库里仍指向它），新 key 已清理，无孤儿、无 404
+    expect(r.r2.store.has('tmp/1_a.png')).toBe(true);
+    expect([...r.r2.store.keys()].some((k) => /^attach\/\d{6}\//.test(k))).toBe(false);
   });
 });
 
@@ -421,7 +517,7 @@ describe('列表缩略图', () => {
     const r = makeEnv(baseRules());
     const res = await app.request(
       '/api/attachments',
-      { method: 'POST', headers: authHeaders(), body: uploadForm(new TextEncoder().encode('hello'), webpHeader()) },
+      { method: 'POST', headers: authHeaders(), body: uploadForm(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]), webpHeader()) },
       r.env as never,
     );
     expect(((await res.json()) as { code: number }).code).toBe(Code.OK);
@@ -432,11 +528,10 @@ describe('列表缩略图', () => {
 
   it('缩略图不是 WebP（客户端编码降级成 PNG）→ 丢弃但上传照常成功', async () => {
     const r = makeEnv(baseRules());
-    const png = new Uint8Array(16);
-    png.set([0x89, 0x50, 0x4e, 0x47], 0); // "\x89PNG"
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0]); // 合法 PNG 头
     const res = await app.request(
       '/api/attachments',
-      { method: 'POST', headers: authHeaders(), body: uploadForm(new TextEncoder().encode('hello'), png) },
+      { method: 'POST', headers: authHeaders(), body: uploadForm(png, png) },
       r.env as never,
     );
     expect(((await res.json()) as { code: number }).code).toBe(Code.OK);
@@ -479,5 +574,17 @@ describe('列表缩略图', () => {
     expect(((await res.json()) as { code: number }).code).toBe(Code.OK);
     expect(r.r2.store.has('attach/202410/x.png')).toBe(false);
     expect(r.r2.store.has('attach/thumb/42.webp')).toBe(false);
+  });
+});
+
+describe('C1 存量附件中尺寸回填的校验', () => {
+  /** 最小 WebP：RIFF + WEBP 魔数（isWebp 只查头部） */
+  const WEBP = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+
+  it('合法 WebP 且体积在上限内 → 通过；非 WebP / 超限 / 空 → 拒绝', () => {
+    expect(isValidWideWebp(WEBP)).toBe(true);
+    expect(isValidWideWebp(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))).toBe(false);
+    expect(isValidWideWebp(WEBP, ATTACH_WIDE_MAX_BYTES + 1)).toBe(false);
+    expect(isValidWideWebp(new Uint8Array(0))).toBe(false);
   });
 });

@@ -5,13 +5,16 @@ import {
   CONTENT_LANG_NATIVE_NAMES,
   CONTENT_LANGS,
   detectContentLang,
+  forumIconOf,
   type ContentLang,
   type ForumNode,
 } from '@freeidx/shared';
 import { BanScope, effectiveBanScope } from '@freeidx/shared';
 import { createThread, fmtDate } from '../../../lib/api';
 import { nonNegInt } from '../../../lib/params';
-import { clearComposeDraft, readComposeDraft, writeComposeDraft } from '../../../lib/compose-draft';
+import { clearComposeDraft, readComposeDraft, writeComposeDraft, type ComposeDraft } from '../../../lib/compose-draft';
+import { dropCloudDraft, fetchCloudDraft, parseHistoryDraft, pushCloudDraft } from '../../../lib/cloud-draft';
+import { DraftHistorySelect, type DraftHistoryItem } from '../../../components/DraftHistorySelect';
 import { type ComposerSubmit } from '../../../components/Composer';
 import { LazyComposer, preloadComposer } from '../../../components/ComposerAsync';
 import { Alert, Button, Card, CardTabs, Modal, TagBadge, cx, inputCls } from '../../../components/ui';
@@ -19,6 +22,7 @@ import { Icon } from '../../../components/icons';
 import { useAuth } from '../../../store/auth';
 import { useContentLangMode } from '../../../store/contentLang';
 import { useLight } from '../../../store/theme';
+import { mark } from '../../../lib/ui-watchdog';
 import { useAuthModal } from '../../../store/authModal';
 import { useForumName, useLocalizedSetting, useT } from '../../../lib/i18n';
 
@@ -41,7 +45,7 @@ function ForumPickCard({ f, on, drill, onClick }: { f: ForumNode; on: boolean; d
       {f.iconUrl ? (
         <img src={f.iconUrl} alt="" className="size-6 shrink-0 rounded-full object-contain" />
       ) : (
-        <Icon name="folder" className="size-4 shrink-0 text-zh-grey" />
+        <Icon name={forumIconOf(fname(f))} className="size-4 shrink-0 text-zh-grey" />
       )}
       <span className="min-w-0 flex-1 truncate text-sm text-foreground">{fname(f)}</span>
       {drill && <Icon name="chevron_right" className="size-4 shrink-0 text-zh-grey" />}
@@ -127,7 +131,19 @@ export function ComposePage() {
   const publishedRef = useRef(false);
   /** 「发表主题」并入内容语言行后，页面按钮经该 ref 触发 Composer 内部提交 */
   const submitRef = useRef<(() => void) | null>(null);
-  const detected = detectContentLang(`${subject} ${body}`);
+  /** Composer 显式重置令牌：只有草稿恢复/历史版本回灌才允许覆盖编辑器正文 */
+  const [resetToken, setResetToken] = useState(0);
+  /** 用户是否已开始编辑：云草稿异步回填不得覆盖用户输入 */
+  const dirtyRef = useRef(false);
+  /** 本地已知的云端草稿版本（乐观锁基线），0 = 云端暂无草稿 */
+  const cloudBaseRef = useRef(0);
+  /** 云端写入被乐观锁拒绝时的提示（本地草稿原样保留） */
+  const [draftMsg, setDraftMsg] = useState('');
+  /** Composer 附件上传态：外部「发表主题」按钮与内置按钮共用同一 disabled 条件 */
+  const [composerBusy, setComposerBusy] = useState(false);
+  /* 语言预判扫的是「标题 + 整段正文 HTML」，输入时每次按键都会重算；缓存到内容真正变化再算，
+     避免高频 setState（输入 / 草稿回填 / 自动保存）叠加无谓的正则扫描。 */
+  const detected = useMemo(() => detectContentLang(`${subject} ${body}`), [subject, body]);
   const [tab, setTab] = useState<'fn' | 'file'>('fn');
   /* 分类弹窗（#staticBackdrop：一级 → 二级两步单选） */
   const [fidDlg, setFidDlg] = useState(false);
@@ -171,7 +187,10 @@ export function ComposePage() {
     onSuccess: (d) => {
       /* 发布成功：先清本地草稿，再跳详情（否则下次进发帖页会把已发布的内容又恢复出来） */
       publishedRef.current = true;
-      if (me) clearComposeDraft(me.uid);
+      if (me) {
+        clearComposeDraft(me.uid);
+        void dropCloudDraft('compose', 0);
+      }
       void qc.invalidateQueries({ queryKey: ['threads'] });
       void qc.invalidateQueries({ queryKey: ['thread'] });
       void refresh();
@@ -180,11 +199,13 @@ export function ComposePage() {
   });
 
   /* 草稿恢复：bootstrap 到位后把上次未发布的表单灌回来（无实质内容的历史脏数据忽略） */
-  useEffect(() => {
-    if (!loaded || !me || restoredRef.current === me.uid) return;
-    restoredRef.current = me.uid;
-    const d = readComposeDraft(me.uid);
+  const [draftHistory, setDraftHistory] = useState<DraftHistoryItem[]>([]);
+  const applyComposeDraft = (d: ComposeDraft | null, reset = true) => {
     if (!d || (!d.subject.trim() && !plainText(d.html))) return;
+    mark('compose:draft-restore');
+    /* 只有显式恢复才换 token：Composer 收到新 token 才 setContent，
+       用户后续 typing 引起的 initialHtml 变化不会再回滚正文。 */
+    if (reset) setResetToken((n) => n + 1);
     setSubject(d.subject);
     setRestoredHtml(d.html);
     setBody(d.html);
@@ -195,6 +216,20 @@ export function ComposePage() {
     setSellNum(d.sellNum);
     setSellType(d.sellType);
     setDraftAt(d.savedAt);
+  };
+  useEffect(() => {
+    if (!loaded || !me || restoredRef.current === me.uid) return;
+    restoredRef.current = me.uid;
+    mark('compose:mount');
+    const local = readComposeDraft(me.uid);
+    applyComposeDraft(local);
+    /* A1 云同步：云端更新则覆盖本地，跨设备续写 */
+    void fetchCloudDraft<Omit<ComposeDraft, 'savedAt'>>('compose', 0).then((r) => {
+      setDraftHistory(r.history);
+      cloudBaseRef.current = r.draft?.savedAt ?? 0;
+      /* B3：云端回填是异步的，用户可能已经 typing；此时只登记基线，绝不覆盖当前正文 */
+      if (r.draft && r.draft.savedAt > (local?.savedAt ?? 0) && !dirtyRef.current) applyComposeDraft(r.draft);
+    });
   }, [loaded, me]);
 
   /* 编辑器懒加载（LazyComposer）：空闲期预热 vendor-editor chunk，使展开即就绪（同 ThreadPage 口径） */
@@ -220,18 +255,24 @@ export function ComposePage() {
         setDraftAt(0);
         return;
       }
-      setDraftAt(
-        writeComposeDraft(me.uid, {
-          subject,
-          html: body,
-          lang: langSel,
-          tags: selTags,
-          fid: pickedFid,
-          sellOn,
-          sellNum,
-          sellType,
-        }),
-      );
+      const draft = {
+        subject,
+        html: body,
+        lang: langSel,
+        tags: selTags,
+        fid: pickedFid,
+        sellOn,
+        sellNum,
+        sellType,
+      };
+      const savedAt = writeComposeDraft(me.uid, draft);
+      setDraftAt(savedAt);
+      void pushCloudDraft('compose', 0, { ...draft, savedAt }, cloudBaseRef.current).then((r) => {
+        if (r.savedAt === 0) return; // 网络失败：fail-soft，本地草稿仍保留，不提示
+        cloudBaseRef.current = r.savedAt;
+        /* 乐观锁拒绝：云端有更新的版本，保留本地正文并提示（复用现有词条，不新增翻译） */
+        setDraftMsg(r.accepted ? '' : 'conflict');
+      });
     }, 800);
     return () => window.clearTimeout(timer);
   }, [loaded, me, subject, body, langSel, selTags, pickedFid, sellOn, sellNum, sellType]);
@@ -275,6 +316,7 @@ export function ComposePage() {
   }
 
   const submit = async (change: ComposerSubmit) => {
+    mark('compose:submit');
     if (!fid) {
       /* 已选一级版块、缺二级版块时给出更具体的提示（两级分开选，缺哪级说哪级） */
       setErr(currentKids.length > 0 ? t('please_select_sub_forum') : t('please_select_forum'));
@@ -322,7 +364,7 @@ export function ComposePage() {
               {currentTop?.iconUrl ? (
                 <img src={currentTop.iconUrl} alt="" className="size-5 shrink-0 rounded-full object-contain" />
               ) : (
-                <Icon name="folder" className="size-4 shrink-0 text-zh-grey" />
+                <Icon name={forumIconOf(currentTop ? fname(currentTop) : '')} className="size-4 shrink-0 text-zh-grey" />
               )}
               <span className="max-w-[10rem] truncate">{currentTop ? fname(currentTop) : t('select_category')}</span>
               <Icon name="chevron_down" className="size-4 shrink-0 text-zh-grey" />
@@ -339,7 +381,7 @@ export function ComposePage() {
                 {currentKid?.iconUrl ? (
                   <img src={currentKid.iconUrl} alt="" className="size-5 shrink-0 rounded-full object-contain" />
                 ) : (
-                  <Icon name="folder" className="size-4 shrink-0 text-zh-grey" />
+                  <Icon name={forumIconOf(currentKid ? fname(currentKid) : '')} className="size-4 shrink-0 text-zh-grey" />
                 )}
                 <span className={cx('max-w-[10rem] truncate', !currentKid && 'text-lt-grey')}>
                   {currentKid ? fname(currentKid) : t('forum_sub_label')}
@@ -376,7 +418,12 @@ export function ComposePage() {
               submitRef={submitRef}
               /* 恢复本地草稿：只在恢复发生的那一刻变化一次，之后由用户编辑接管 */
               initialHtml={restoredHtml}
-              onChange={(c) => setBody(c.html)}
+              resetToken={resetToken}
+              onBusyChange={setComposerBusy}
+              onChange={(c) => {
+                dirtyRef.current = true;
+                setBody(c.html);
+              }}
               onSubmit={submit}
               placeholder={t('content_placeholder')}
               aiProvider={aiEnabled ? String(ext?.['aiDefaultProvider'] ?? 'tongyi') : null}
@@ -491,18 +538,31 @@ export function ComposePage() {
               </>
             )}
             <div className="ml-auto flex items-center gap-2">
-              {draftAt > 0 && <span className="text-xs text-lt-grey">{t('draft_autosaved')}</span>}
+              {draftAt > 0 && (
+                <span className="text-xs text-lt-grey">
+                  {t('draft_autosaved')}
+                  {me && (
+                    <DraftHistorySelect
+                      items={draftHistory}
+                      onPick={(h) => {
+                        applyComposeDraft(parseHistoryDraft<Omit<ComposeDraft, 'savedAt'>>(h.payload, h.savedAt));
+                      }}
+                    />
+                  )}
+                </span>
+              )}
               <Button
                 type="button"
                 loading={create.isPending}
                 loadingText={t('submitting_dots')}
-                disabled={create.isPending}
+                disabled={create.isPending || composerBusy}
                 onClick={() => submitRef.current?.()}
               >
                 {t('thread_create')}
               </Button>
             </div>
           </div>
+          {draftMsg && <p className="mt-2 text-xs text-destructive">{t('operation_failed')} · {t('draft_autosaved')}</p>}
         </Card>
       </div>
 

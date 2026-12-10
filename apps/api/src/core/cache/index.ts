@@ -53,9 +53,17 @@ const KEY_POLICIES: Record<string, KeyPolicy> = {
    */
   online_count: { ttl: 30, layers: ['L0'] },
 };
-/** 前缀策略：user:{uid} = L0+L2/30s（禁 KV） */
+/**
+ * A5：user:{uid} 只挂 L2（D1 bbs_cache），**禁用 L0**。
+ * 该条目同时承载安全判定字段（gid / banScope / banUntil / token_version），而 L0 是逐 isolate
+ * 内存：写路径的 cache.del() 只能清掉当前 isolate 的 L0，其它 isolate 最长 30s 仍拿旧 gid 放行
+ * （降组/封禁后仍可看私密版块、旧 tv 仍匹配）。改 L2-only 后 del() 的 DELETE 落 D1，
+ * 对所有 isolate 立即生效；展示字段仍在 L2 缓存 30s，缓存策略本身没有取消。
+ * 代价：每个已登录请求多一次 bbs_cache 点查（与 rate_counter 权威计数同口径），用一次廉价读换
+ * 权限判定的跨 isolate 强一致。
+ */
 export function policyFor(key: string): KeyPolicy {
-  if (key.startsWith('user:')) return { ttl: 30, layers: ['L0', 'L2'] };
+  if (key.startsWith('user:')) return { ttl: 30, layers: ['L2'] };
   /**
    * 发信预算计数（modules/auth）：必须每次读到权威值。
    * 走 L0 会让每个 isolate 各自持有 30s 前的旧计数，等价于把限流阈值放大数倍 —— 这类
@@ -67,6 +75,11 @@ export function policyFor(key: string): KeyPolicy {
   // 登录失败计数（C2：内存桶 → L2 权威）：多 isolate 下同一账号/来源各自 FAIL_LIMIT 次可绕过，
   // 必须每次读到 L2 权威值（同 send_ip/code_fail 口径），跨实例一致。
   if (key.startsWith('login_fail:')) return { ttl: 3600, layers: ['L2'] };
+  // 找回密码 confirm 失败计数（A1）：同 email×IP 跨 isolate 权威，防 token 批量试错。
+  if (key.startsWith('reset_fail:')) return { ttl: 900, layers: ['L2'] };
+  // 发帖/回帖频控计数（A2）：计数型键必须每次读 L2 权威值，L0 会让每个 isolate 各自
+  // 计满阈值，多实例下等于把限额放大 N 倍（同 login_fail 口径）。
+  if (key.startsWith('write_rate:')) return { ttl: 600, layers: ['L2'] };
   return KEY_POLICIES[key] ?? { ttl: 60, layers: ['L0', 'L2'] };
 }
 

@@ -239,6 +239,7 @@
     "ai_provider_moka": "Moka ModelScope",
     "ai_provider_tianshu": "SenseTime SenseNova",
     "md_source_mode": "Markdown source",
-    "md_editor_mode": "Rich text editor"
+    "md_editor_mode": "Rich text editor",
+    "md_loading": "Loading editor…"
   }
 }

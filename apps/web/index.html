@@ -3,6 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- C1 外域 DNS 预解析：站内资源（字体/图/主题/JS/CSS）全部同源，preconnect 对同源零收益；
+         唯一会请求的第三方域是 Cloudflare Turnstile 验证脚本（登录/注册/发帖按需注入），
+         这里只做 dns-prefetch（纯 DNS 解析、不建连、不受 CSP connect-src 'self' 约束、零副作用），
+         让首次触发验证时省一次 DNS 往返。刻意不用 preconnect：CSP connect-src 不含该域，会被拦截告警。 -->
+    <link rel="dns-prefetch" href="//challenges.cloudflare.com" />
     <!-- A1 PWA：可安装（manifest）+ iOS 主屏图标 + 状态栏色（与品牌深蓝一致，见 icons/gen 的 brand-wordmark 色） -->
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />

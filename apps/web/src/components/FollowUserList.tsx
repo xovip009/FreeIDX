@@ -53,6 +53,7 @@ function FollowUserRow({
               type="button"
               className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-lt-grey transition-colors hover:text-brand"
               title={t('remark_label')}
+              aria-label={t('remark_label')}
               onClick={onRemark}
             >
               <Icon name="edit" className="size-3.5" />
@@ -61,6 +62,7 @@ function FollowUserRow({
               type="button"
               className={cxRow('inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs transition-colors', u.dynamic ? 'text-[#00b96b]' : 'text-lt-grey hover:text-brand')}
               title={t('dynamic_label')}
+              aria-label={t('dynamic_label')}
               aria-pressed={u.dynamic}
               onClick={onDynamic}
             >

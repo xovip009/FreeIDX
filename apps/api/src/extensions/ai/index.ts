@@ -14,7 +14,7 @@ import { L, t0 } from '../../core/i18n';
 import { loadExtConfig, loadExtSecret } from '../../core/ext-store';
 import { loadViewer } from '../../core/loaders';
 import { chargePoints, applyPointChange } from '../../core/points';
-import { rateLimitAllow, kvQuotaAllow, kvQuotaIncrement, buildSystemPrompt } from './pure';
+import { rateLimitAllow, kvQuotaAllow, kvQuotaIncrement, aiCostReserve, aiCostRelease, buildSystemPrompt } from './pure';
 import DEFAULT_BLOCK_LIST from './blocklist.json';
 import type { D1b } from '../../core/db';
 import type { Cache } from '../../core/cache';
@@ -26,7 +26,7 @@ const AI_PROVIDERS = [
   { id: 'deepseek', name: L('DeepSeek', 'DeepSeek', 'DeepSeek', 'DeepSeek', 'DeepSeek', 'DeepSeek', 'DeepSeek', 'DeepSeek', 'DeepSeek', 'DeepSeek'), baseUrl: 'https://api.deepseek.com' },
   { id: 'zhipu', name: L('智谱 GLM', '智譜 GLM', 'Zhipu GLM', 'Zhipu GLM', 'Zhipu GLM', 'Zhipu GLM', 'Zhipu GLM', 'Zhipu GLM', 'Zhipu GLM', 'Zhipu GLM'), baseUrl: 'https://open.bigmodel.cn/api/paas/v4' },
   { id: 'moka', name: L('魔搭 ModelScope', '魔搭 ModelScope', 'Moka ModelScope', 'Moka ModelScope', 'Moka ModelScope', 'Moka ModelScope', 'Moka ModelScope', 'Moka ModelScope', 'Moka ModelScope', 'Moka ModelScope'), baseUrl: 'https://api-inference.modelscope.cn/v1' },
-  { id: 'tianshu', name: L('商汤 SenseNova', '商湯 SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova'), baseUrl: 'https://api.sensenova.cn/compatible-mode/v1' },
+  { id: 'tianshu', name: L('商汤 SenseNova', '商湯 SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova', 'SenseTime SenseNova'), baseUrl: 'https://token.sensenova.cn/v1' },
 ] as const;
 
 export type AiProviderId = (typeof AI_PROVIDERS)[number]['id'];
@@ -37,7 +37,7 @@ const DEFAULT_MODELS: Record<string, string> = {
   deepseek: 'deepseek-chat',
   zhipu: 'glm-4-flash',
   moka: 'Qwen/Qwen2.5-7B-Instruct',
-  tianshu: 'SenseChat-Turbo',
+  tianshu: 'sensenova-6.8-flash-lite',
 };
 
 /** 密钥存储键名（ext:ai:secret）：每个供应商一个 apiKey */
@@ -48,6 +48,48 @@ const SECRET_KEYS: Record<string, string> = {
   moka: 'mokaKey',
   tianshu: 'tianshuKey',
 };
+
+/** 供应商定义（运行时合并内置 + 配置自定义），name 为 LocText（多语言元组或普通字符串） */
+export interface AiProviderDef {
+  id: string;
+  name: string | Record<string, string>;
+  baseUrl: string;
+  defaultModel: string;
+  secretKey: string;
+  builtin: boolean;
+}
+
+/**
+ * 合并内置供应商 + 后台自定义供应商（ext:ai:config.customProviders 数组，每项 {id,name,baseUrl,defaultModel}）。
+ * 自定义供应商须有 id 与 baseUrl；secretKey 统一为 `${id}Key`（存 ext:ai:secret）。
+ * chat / pref / 测试 / 摘要回填 / bootstrap 全部走此解析，供应商不再固定死。
+ */
+export function getAllProviders(extCfg: Record<string, unknown>): AiProviderDef[] {
+  const builtin: AiProviderDef[] = AI_PROVIDERS.map((p) => ({
+    id: p.id,
+    name: p.name,
+    baseUrl: p.baseUrl,
+    defaultModel: DEFAULT_MODELS[p.id] ?? '',
+    secretKey: SECRET_KEYS[p.id] ?? p.id,
+    builtin: true,
+  }));
+  const raw = extCfg['customProviders'];
+  const custom: AiProviderDef[] = Array.isArray(raw)
+    ? raw.map((r) => {
+        const o = (r ?? {}) as Record<string, unknown>;
+        const id = String(o.id ?? '').trim();
+        return {
+          id,
+          name: String(o.name ?? '').trim() || id,
+          baseUrl: String(o.baseUrl ?? '').trim().replace(/\/+$/, ''),
+          defaultModel: String(o.defaultModel ?? '').trim(),
+          secretKey: `${id}Key`,
+          builtin: false,
+        };
+      }).filter((p) => p.id && p.baseUrl)
+    : [];
+  return [...builtin, ...custom];
+}
 
 /** 后台 schema 字段：每个供应商一行密钥（target=secret，AES-GCM） */
 export const aiProviderSchema = {
@@ -93,6 +135,37 @@ export const aiProviderSchema = {
         `${p.id} API 키를 발급받아 입력하세요. AES-GCM으로 암호화 저장되며 화면에 표시되지 않습니다.`,
         `Obtén la clave API de ${p.id} y pégala. Se almacena cifrada (AES-GCM), nunca se muestra.`,
         `Obtenez la clé API ${p.id} et collez-la. Stockée chiffrée (AES-GCM), jamais affichée.`,
+      ),
+    })),
+    // 每个供应商「模型」字段：留空用内置默认（DEFAULT_MODELS）；测试功能可直接验证该模型是否生效
+    ...AI_PROVIDERS.map((p) => ({
+      key: `${p.id}Model`,
+      target: 'config' as const,
+      type: 'text' as const,
+      label: p.name,
+      placeholder: L(
+        `留空 = 默认 ${DEFAULT_MODELS[p.id]}`,
+        `留空 = 默認 ${DEFAULT_MODELS[p.id]}`,
+        `blank = default ${DEFAULT_MODELS[p.id]}`,
+        `пусто = по умолчанию ${DEFAULT_MODELS[p.id]}`,
+        `ว่าง = ค่าเริ่มต้น ${DEFAULT_MODELS[p.id]}`,
+        `leer = Standard ${DEFAULT_MODELS[p.id]}`,
+        `空欄 = デフォルト ${DEFAULT_MODELS[p.id]}`,
+        `비우면 기본 ${DEFAULT_MODELS[p.id]}`,
+        `vacío = por defecto ${DEFAULT_MODELS[p.id]}`,
+        `vide = par défaut ${DEFAULT_MODELS[p.id]}`,
+      ),
+      help: L(
+        '指定该供应商实际使用的模型名；留空则用内置默认。魔搭（moka）须用 ModelScope Model-Id（如 Qwen/Qwen2.5-7B-Instruct）。',
+        '指定該供應商實際使用的模型名；留空則用內置預設。魔搭（moka）須用 ModelScope Model-Id（如 Qwen/Qwen2.5-7B-Instruct）。',
+        'Set the actual model name for this provider; blank = built-in default. Moka requires a ModelScope Model-Id (e.g. Qwen/Qwen2.5-7B-Instruct).',
+        'Укажите фактическое имя модели; пусто = встроенное по умолчанию. Moka требует ModelScope Model-Id.',
+        'ระบุชื่อโมเดลจริง; ว่าง = ค่าเริ่มต้นในตัว Moka ต้องใช้ ModelScope Model-Id',
+        'Tatsächlichen Modellnamen setzen; leer = eingebauter Standard. Moka benötigt ModelScope Model-Id.',
+        '実際のモデル名を指定。空欄=内蔵デフォルト。Moka は ModelScope Model-Id が必要。',
+        '실제 모델명 지정; 비우면 내장 기본값. Moka는 ModelScope Model-Id 필요.',
+        'Establecer el nombre real del modelo; vacío = predeterminado integrado. Moka requiere ModelScope Model-Id.',
+        'Définir le nom réel du modèle ; vide = valeur intégrée par défaut. Moka exige un ModelScope Model-Id.',
       ),
     })),
     {
@@ -310,20 +383,20 @@ function aiChatHandler() {
       return json({ code: -1, message: 'provider and prompt are required' });
     }
 
-    const providerDef = AI_PROVIDERS.find((p) => p.id === provider);
+    // 读扩展配置（aiCost 固定费 / aiTokenCost 按 token 计费 / aiDailyQuota 日配额 / aiFailover 备用链 / customProviders 自定义供应商）。
+    //    需在解析供应商之前：自定义供应商来自 config.customProviders。
+    const extCfg = await loadExtConfig(cache, db, 'ai');
+    const providerDef = getAllProviders(extCfg).find((p) => p.id === provider);
     if (!providerDef) {
       return json({ code: -1, message: `unknown provider: ${provider}` });
     }
 
     // 读密钥（AES-GCM 解密）
     const secret = await loadExtSecret(db, 'ai', ctx.env);
-    const apiKey = String(secret[SECRET_KEYS[provider] ?? provider] ?? '').trim();
+    const apiKey = String(secret[providerDef.secretKey] ?? '').trim();
     if (!apiKey) {
       return json({ code: 503, message: `${provider} API key not configured` }, 503);
     }
-
-    // 读扩展配置（aiCost 固定费 / aiTokenCost 按 token 计费 / aiDailyQuota 日配额 / aiFailover 备用链）
-    const extCfg = await loadExtConfig(cache, db, 'ai');
     const cost = Math.max(0, Math.trunc(Number(extCfg['aiCost'] ?? 0)));
     const tokenCost = Math.max(0, Math.trunc(Number(extCfg['aiTokenCost'] ?? 0)));
     const quota = Math.max(0, Math.trunc(Number(extCfg['aiDailyQuota'] ?? 0)));
@@ -339,28 +412,45 @@ function aiChatHandler() {
     ];
     const findBlocked = (txt: string): string | null => blockWords.find((w) => w && txt.includes(w)) ?? null;
 
-    // ③ 日配额闸门（KV 持久化，多实例/冷启动一致）：
-    //    在计费/调上游之前先拦，超额直接 429，避免无效扣费。
-    if (!(await kvQuotaAllow(ctx.env.CACHE, v.uid, quota))) {
+    // ③ 日配额闸门（D1 原子 UPSERT，按 uid+UTC 日分桶；多 isolate 并发以数据库权威计数判定）：
+    //    在计费/调上游之前先拦并占位，超额直接 429，避免无效扣费。
+    if (!(await kvQuotaAllow(ctx.env.CACHE, v.uid, quota, db))) {
       return json({ code: 429, message: t0('ai.quotaExceeded') }, 429);
     }
 
-    // A4 日成本上限：基于 bbs_ai_audit 当日实际扣费，超限即拒绝（防超支）。
-    //    UTC 日界与审计表口径一致；低频（日配额内），1 条聚合查询可接受。
+    /* A4 日成本上限：由「读审计 SUM(cost) 后写」改为「调用前原子预留，调用后按实际 cost 校正/释放」。
+     * 预留走 rate_counter 的 ai_cost 日桶，与审计表口径一致（UTC 日）；超限立即释放预留。
+     * 计费/上游失败路径一律释放，成功路径以实际 bill 校正，审计随后同步落库。 */
+    let reservedCost = 0;
+    const releaseCost = async (): Promise<void> => {
+      if (reservedCost <= 0) return;
+      await aiCostRelease(db, v.uid, reservedCost);
+      reservedCost = 0;
+    };
+    const reconcileCost = async (bill: number): Promise<void> => {
+      if (bill > reservedCost) {
+        const total = await aiCostReserve(db, v.uid, bill - reservedCost);
+        reservedCost = bill;
+        if (costCap > 0 && total > costCap) {
+          console.warn(`[ai] cost cap overshot by actual bill uid=${v.uid} total=${total} cap=${costCap}`);
+        }
+      } else if (bill < reservedCost) {
+        await aiCostRelease(db, v.uid, reservedCost - bill);
+        reservedCost = bill;
+      }
+    };
     if (costCap > 0) {
-      const dayStart = Math.floor(Date.now() / 1000 / 86400) * 86400;
-      const spentRow = await db
-        .prepare<{ s: number }>('SELECT COALESCE(SUM(cost),0) AS s FROM bbs_ai_audit WHERE create_date >= ?')
-        .bind(dayStart)
-        .first<{ s: number }>();
-      const spent = Number(spentRow?.s ?? 0);
-      if (spent + cost > costCap) {
+      const total = await aiCostReserve(db, v.uid, cost);
+      reservedCost = cost;
+      if (total > costCap) {
+        await releaseCost();
         return json({ code: 429, message: t0('ai.costCapExceeded') }, 429);
       }
     }
 
     // ④ 端点可用性先查（baseUrl 留空 = 非可外部调用供应商）：在扣费前拦，避免无效扣费。
     if (!providerDef.baseUrl) {
+      await releaseCost();
       return json({ code: 503, message: `${provider} endpoint not configured / not publicly available` }, 503);
     }
 
@@ -377,6 +467,7 @@ function aiChatHandler() {
         ts: Math.floor(Date.now() / 1000),
       });
       if (r === 'insufficient') {
+        await releaseCost();
         return json({ code: 403, message: t0('credits.insufficient') }, 403);
       }
       if (r === 'charged') charged = true;
@@ -423,23 +514,25 @@ function aiChatHandler() {
       { role: 'user', content: prompt },
     ];
 
-    const model = String(body.model ?? DEFAULT_MODELS[provider] ?? '');
+    // 模型优先级：请求显式 model > 后台配置 <provider>Model > 供应商默认（内置 DEFAULT_MODELS / 自定义 defaultModel）；空则交给上游默认。
+    const model = String(body.model ?? extCfg[`${provider}Model`] ?? providerDef.defaultModel ?? '');
     const stream = body.stream === true;
     const startedAt = Date.now();
 
-    /* AI 调用审计（M）：独立落 bbs_ai_audit（provider/token/耗时/成败）；失败静默不阻断主流程 */
-    const auditFn = (
+    /* AI 调用审计（M）：独立落 bbs_ai_audit（provider/token/耗时/成败）。
+     * A4：改为 await，不再 fire-and-forget——审计是成本上限的账本来源，异步写会在进程退出时丢账。 */
+    const auditFn = async (
       ok: boolean,
       usage: { prompt_tokens?: number; completion_tokens?: number } | undefined,
       error?: string,
       bill?: number,
-    ) => {
-      void writeAiAudit(db, { uid: v.uid, provider, model: model || DEFAULT_MODELS[provider] || '', action, stream, ok, usage, cost: bill ?? cost, ms: Date.now() - startedAt, error });
+    ): Promise<void> => {
+      await writeAiAudit(db, { uid: v.uid, provider, model: model || DEFAULT_MODELS[provider] || '', action, stream, ok, usage, cost: bill ?? cost, ms: Date.now() - startedAt, error });
     };
 
     /* 供应商故障转移链（#12）：主 provider 失败时按 aiFailover 顺序尝试已配密钥的备用。
      * 仅纳入端点有效（baseUrl 非空）且密钥非空的候选；主 provider 固定在首位。 */
-    const providerChain = buildProviderChain(secret, provider, model, String(extCfg['aiFailover'] ?? ''));
+    const providerChain = buildProviderChain(secret, extCfg, provider, model, String(extCfg['aiFailover'] ?? ''));
 
     /* 流式分支（SSE）：上游 stream:true 逐帧透传 data: 行；
      * 成功收口才扣费+配额+1，中途异常/上游报错走 refund() 对称回滚。 */
@@ -449,10 +542,13 @@ function aiChatHandler() {
         temperature: action === 'polish' ? 0.7 : 0.3,
         uid: v.uid,
         kv: ctx.env.CACHE,
+        db,
         settle: settleTokenCharge,
         refund,
+        costSettle: reconcileCost,
+        costRelease: releaseCost,
         blockWords,
-        audit: (ok, usage, error) => auditFn(ok, usage, error),
+        audit: (ok, usage, error, bill) => auditFn(ok, usage, error, bill),
       });
     }
 
@@ -486,8 +582,9 @@ function aiChatHandler() {
         }
       }
       if (!res) {
+        await releaseCost();
         await refund();
-        auditFn(false, undefined, lastErr || 'AI provider unavailable');
+        await auditFn(false, undefined, lastErr || 'AI provider unavailable');
         return json({ code: -1, message: lastErr || 'AI provider unavailable' }, 502);
       }
 
@@ -499,18 +596,21 @@ function aiChatHandler() {
       // A3 合规过滤：命中违禁词 → 回滚已扣费 + 不递增配额 + 拒绝展示
       const blockedWord = findBlocked(text);
       if (blockedWord) {
+        await releaseCost();
         await refund();
-        auditFn(false, j.usage, `content blocked by compliance filter: ${blockedWord}`);
+        await auditFn(false, j.usage, `content blocked by compliance filter: ${blockedWord}`);
         return json({ code: 422, message: t0('ai.blockedContent') }, 422);
       }
-      await kvQuotaIncrement(ctx.env.CACHE, v.uid);
+      await kvQuotaIncrement(ctx.env.CACHE, v.uid, db);
       const settle = await settleTokenCharge(j.usage);
       if (!settle.ok) {
+        await releaseCost();
         await refund();
-        auditFn(false, j.usage, 'insufficient balance for token usage');
+        await auditFn(false, j.usage, 'insufficient balance for token usage');
         return json({ code: 402, message: t0('credits.insufficient') }, 402);
       }
-      auditFn(true, j.usage, undefined, settle.bill);
+      await reconcileCost(settle.bill);
+      await auditFn(true, j.usage, undefined, settle.bill);
       return json({
         code: 0,
         data: {
@@ -522,8 +622,9 @@ function aiChatHandler() {
         },
       });
     } catch (e) {
+      await releaseCost();
       await refund();
-      auditFn(false, undefined, e instanceof Error ? e.message : String(e));
+      await auditFn(false, undefined, e instanceof Error ? e.message : String(e));
       return json({ code: -1, message: `AI request failed: ${e instanceof Error ? e.message : String(e)}` }, 502);
     }
   };
@@ -535,15 +636,19 @@ interface StreamSseArgs {
   temperature: number;
   uid: number;
   kv: KVNamespace;
+  db: D1b;
   settle: (usage?: { prompt_tokens?: number; completion_tokens?: number }) => Promise<{ ok: boolean; bill: number }>;
   refund: () => Promise<unknown>;
+  /** A4 成本预留：成功按实际账单校正，失败释放 */
+  costSettle: (bill: number) => Promise<void>;
+  costRelease: () => Promise<void>;
   /** A3 合规过滤：命中即中断流并回滚 */
   blockWords: string[];
   /** AI 调用审计（M）：流结束/失败时回调（ok/usage/error；ms 由调用方闭包计算） */
-  audit: (ok: boolean, usage?: { prompt_tokens?: number; completion_tokens?: number }, error?: string) => void;
+  audit: (ok: boolean, usage?: { prompt_tokens?: number; completion_tokens?: number }, error?: string, bill?: number) => Promise<void>;
 }
 function streamSse(a: StreamSseArgs): Promise<Response> {
-  const { chain, messages, temperature, uid, kv, settle, refund, audit, blockWords } = a;
+  const { chain, messages, temperature, uid, kv, db, settle, refund, costSettle, costRelease, audit, blockWords } = a;
   return (async () => {
     const encoder = new TextEncoder();
     /* 故障转移：按链顺序尝试上游，第一个 2xx 即启用；全部失败才回滚+报错。 */
@@ -571,10 +676,12 @@ function streamSse(a: StreamSseArgs): Promise<Response> {
       }
     }
     if (!upstream) {
+      await costRelease();
       await refund();
       return json({ code: -1, message: lastErr || 'AI provider unavailable' }, 502);
     }
     if (!upstream.body) {
+      await costRelease();
       await refund();
       return json({ code: -1, message: 'AI provider returned empty stream' }, 502);
     }
@@ -615,14 +722,16 @@ function streamSse(a: StreamSseArgs): Promise<Response> {
               if (!payload) continue;
               if (payload === '[DONE]') {
                 settled = true;
-                await kvQuotaIncrement(kv, uid);
+                await kvQuotaIncrement(kv, uid, db);
                 const s = await settle(usage);
                 if (!s.ok) {
+                  await costRelease();
                   await refund();
-                  audit(false, usage, 'insufficient balance for token usage');
+                  await audit(false, usage, 'insufficient balance for token usage');
                   send({ error: 'insufficient balance for token usage' });
                 } else {
-                  audit(true, usage);
+                  await costSettle(s.bill);
+                  await audit(true, usage, undefined, s.bill);
                   send({ done: true, charged: s.bill });
                 }
                 break;
@@ -635,8 +744,9 @@ function streamSse(a: StreamSseArgs): Promise<Response> {
               }
               if (j.error) {
                 settled = true;
+                await costRelease();
                 await refund();
-                audit(false, usage, j.error);
+                await audit(false, usage, j.error);
                 send({ error: j.error });
                 break;
               }
@@ -647,8 +757,9 @@ function streamSse(a: StreamSseArgs): Promise<Response> {
                 const bw = blockWords.find((w) => w && acc.includes(w));
                 if (bw) {
                   settled = true;
+                  await costRelease();
                   await refund();
-                  audit(false, usage, `content blocked by compliance filter: ${bw}`);
+                  await audit(false, usage, `content blocked by compliance filter: ${bw}`);
                   send({ error: 'content blocked by compliance filter' });
                   break;
                 }
@@ -659,13 +770,17 @@ function streamSse(a: StreamSseArgs): Promise<Response> {
           }
           if (!settled) {
             // 上游流被截断但未发 [DONE]/error：按失败处理，回滚
+            await costRelease();
             await refund();
-            audit(false, usage, 'AI stream ended unexpectedly');
+            await audit(false, usage, 'AI stream ended unexpectedly');
             send({ error: 'AI stream ended unexpectedly' });
           }
         } catch (e) {
-          if (!settled) await refund();
-          audit(false, usage, `AI stream interrupted: ${e instanceof Error ? e.message : String(e)}`);
+          if (!settled) {
+            await costRelease();
+            await refund();
+          }
+          await audit(false, usage, `AI stream interrupted: ${e instanceof Error ? e.message : String(e)}`);
           send({ error: `AI stream interrupted: ${e instanceof Error ? e.message : String(e)}` });
         } finally {
           try {
@@ -727,8 +842,14 @@ function aiPrefWriteHandler() {
     if (!u) return json({ code: 401, message: t0('common.pleaseLogin') }, 401);
     const body = await (c as AiCtx).req.json().catch(() => ({} as Record<string, unknown>));
     const provider = String(body.provider ?? '').trim();
-    if (provider && !AI_PROVIDERS.some((p) => p.id === provider)) {
-      return json({ code: -1, message: `unknown provider: ${provider}` });
+    if (provider) {
+      const ctx = c as AiCtx;
+      const db = ctx.get('db') as D1b;
+      const cache = ctx.get('cache') as Cache;
+      const extCfg = await loadExtConfig(cache, db, 'ai');
+      if (!getAllProviders(extCfg).some((p) => p.id === provider)) {
+        return json({ code: -1, message: `unknown provider: ${provider}` });
+      }
     }
     try {
       if (provider) {
@@ -753,25 +874,25 @@ interface ChainEntry {
 }
 
 /** 单供应商链项：端点有效且密钥非空才返回（无效=null），供链构建过滤 */
-function chainEntry(secret: Record<string, unknown>, pid: string, model: string): ChainEntry | null {
-  const def = AI_PROVIDERS.find((x) => x.id === pid);
+function chainEntry(secret: Record<string, unknown>, extCfg: Record<string, unknown>, pid: string, model: string): ChainEntry | null {
+  const def = getAllProviders(extCfg).find((x) => x.id === pid);
   if (!def || !def.baseUrl) return null;
-  const apiKey = String(secret[SECRET_KEYS[pid] ?? pid] ?? '').trim();
+  const apiKey = String(secret[def.secretKey] ?? '').trim();
   if (!apiKey) return null;
-  return { provider: pid, model: model || DEFAULT_MODELS[pid] || '', apiKey, baseUrl: def.baseUrl };
+  return { provider: pid, model: model || def.defaultModel || '', apiKey, baseUrl: def.baseUrl };
 }
 
 /** 主 + 备用链（failoverCsv 逗号分隔；仅纳入已配密钥且端点有效者；主固定在首位） */
-function buildProviderChain(secret: Record<string, unknown>, primary: string, model: string, failoverCsv: string): ChainEntry[] {
+function buildProviderChain(secret: Record<string, unknown>, extCfg: Record<string, unknown>, primary: string, model: string, failoverCsv: string): ChainEntry[] {
   const chain: ChainEntry[] = [];
-  const first = chainEntry(secret, primary, model);
+  const first = chainEntry(secret, extCfg, primary, model);
   if (first) chain.push(first);
   const seen = new Set<string>([primary]);
   for (const p of String(failoverCsv ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter((s) => s && !seen.has(s))) {
-    const e = chainEntry(secret, p, '');
+    const e = chainEntry(secret, extCfg, p, '');
     if (e) {
       chain.push(e);
       seen.add(p);
@@ -867,11 +988,11 @@ async function backfillThreadSummary(
   if (String(extCfg['aiSummaryBackfill'] ?? '0') !== '1') return;
   // ② 配额闸门（防反复发帖刷 AI；quota<=0 不限）
   const quota = Math.max(0, Math.trunc(Number(extCfg['aiDailyQuota'] ?? 0)));
-  if (!(await kvQuotaAllow(deps.env.CACHE, arg.uid, quota))) return;
+  if (!(await kvQuotaAllow(deps.env.CACHE, arg.uid, quota, deps.db))) return;
   // ③ 默认 provider + 密钥（未配密钥静默跳过）
   const provider = String(extCfg['aiDefaultProvider'] ?? 'tongyi');
   const secret = await loadExtSecret(deps.db, 'ai', deps.env);
-  const chain = buildProviderChain(secret, provider, '', String(extCfg['aiFailover'] ?? ''));
+  const chain = buildProviderChain(secret, extCfg, provider, '', String(extCfg['aiFailover'] ?? ''));
   if (!chain.length) return;
   // ④ 调上游（summarize 提示词；主贴截断控制成本）
   const prompt = `[Subject] ${arg.subject}\n[OP] ${arg.message.slice(0, 6000)}`;
@@ -882,7 +1003,44 @@ async function backfillThreadSummary(
   const summary = r.data.text.trim().slice(0, SUMMARY_STORE_MAX);
   if (!summary) return;
   await deps.db.prepare('UPDATE bbs_thread SET summary = ? WHERE tid = ?').bind(summary, arg.tid).run();
-  await kvQuotaIncrement(deps.env.CACHE, arg.uid);
+  await kvQuotaIncrement(deps.env.CACHE, arg.uid, deps.db);
+}
+
+/** 测试单个供应商配置（后台「测试模型配置」按钮）：读密钥 + 配置模型，向上游发最小请求验证。
+ * 不扣积分、不写审计、不走故障转移——只验证「密钥有效 + 模型可用」。 */
+export async function aiTestProvider(
+  db: D1b,
+  cache: Cache,
+  env: Env,
+  provider: string,
+): Promise<{ ok: boolean; message: string; model: string }> {
+  const extCfg = await loadExtConfig(cache, db, 'ai');
+  const def = getAllProviders(extCfg).find((p) => p.id === provider);
+  if (!def) return { ok: false, message: `unknown provider: ${provider}`, model: '' };
+  if (!def.baseUrl) return { ok: false, message: `${provider} endpoint not configured / not publicly available`, model: '' };
+  const secret = await loadExtSecret(db, 'ai', env);
+  const apiKey = String(secret[def.secretKey] ?? '').trim();
+  if (!apiKey) return { ok: false, message: `${provider} API key not configured`, model: '' };
+  const model = String(extCfg[`${provider}Model`] ?? def.defaultModel ?? '');
+  try {
+    const r = await fetch(`${def.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: model || undefined,
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 8,
+        temperature: 0,
+      }),
+    });
+    if (r.ok) {
+      return { ok: true, message: `OK — ${model || '(default model)'} responded normally`, model };
+    }
+    const body = await r.text().catch(() => '');
+    return { ok: false, message: `HTTP ${r.status}: ${body.slice(0, 200)}`, model };
+  } catch (e) {
+    return { ok: false, message: `request failed: ${e instanceof Error ? e.message : String(e)}`, model };
+  }
 }
 
 export const aiProviderModule: ExtensionModule = {
@@ -902,10 +1060,30 @@ export const aiProviderModule: ExtensionModule = {
     api.registerRoute('GET', '/ai/pref', aiPrefReadHandler());
     api.registerRoute('POST', '/ai/pref', aiPrefWriteHandler());
 
-    // 贡献 bootstrap：前台据此知道 AI 功能是否可用 + 当前默认 provider
-    api.contributeBootstrap((ext) => {
+    // 贡献 bootstrap：前台据此知道 AI 功能是否可用 + 默认 provider + 可用供应商列表（含自定义）
+    api.contributeBootstrap(async (ext) => {
       ext['aiEnabled'] = true;
       ext['aiDefaultProvider'] = 'tongyi';
+      const ctx = api.ctx as { db: D1b; cache: Cache; env: Env } | null;
+      if (!ctx) return;
+      try {
+        const secret = await loadExtSecret(ctx.db, 'ai', ctx.env);
+        const extCfg = await loadExtConfig(ctx.cache, ctx.db, 'ai');
+        const all = getAllProviders(extCfg);
+        // 全部供应商（内置 + 自定义）：内置 name 留空（前台走 ai_provider_* 词条），自定义用配置 name；
+        // hasKey 供前台禁用未配密钥的选项。
+        ext['aiProviders'] = all.map((p) => ({
+          id: p.id,
+          name: p.builtin ? '' : (typeof p.name === 'string' ? p.name : p.id),
+          defaultModel: p.defaultModel,
+          hasKey: Boolean(String(secret[p.secretKey] ?? '').trim()),
+        }));
+        // 默认供应商 = 第一个已配密钥者；全未配则回退 tongyi（避免默认落到未配密钥供应商导致 503）
+        const firstWithKey = all.find((p) => Boolean(String(secret[p.secretKey] ?? '').trim()));
+        ext['aiDefaultProvider'] = firstWithKey?.id ?? 'tongyi';
+      } catch {
+        /* bootstrap 失败不阻断渲染，仅不下发 aiProviders */
+      }
     });
   },
 };

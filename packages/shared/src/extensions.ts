@@ -48,7 +48,7 @@ export type EventPayload<N extends EventName> = ExtensionEvents[N];
  * seo/geo 插件消费同一份 PageMeta，不重复实现数据拉取。
  */
 export interface PageMeta {
-  kind: 'index' | 'forum' | 'thread' | 'user' | 'mythread';
+  kind: 'index' | 'forum' | 'thread' | 'user' | 'mythread' | 'tag' | 'collection';
   canonical: string;
   title: string;
   description: string;
@@ -68,6 +68,15 @@ export interface PageMeta {
     seoKeywords?: string;
     lastDate?: number;
     digest?: number;
+    /** B4 JSON-LD 增强：作者名 / 回帖数 / 版块名（仅 seo 插件消费，字段缺省时省略对应结构化数据） */
+    username?: string;
+    posts?: number;
+    forumName?: string;
+    /** C2 聚合页 ItemList：标签/合集页的主题条目（seo 插件据此输出 JSON-LD ItemList） */
+    items?: { tid: number; subject: string }[];
+    /** C1 富媒体结构化数据：主题正文里识别出的 FAQ 问答 / HowTo 步骤（seo 插件输出对应 JSON-LD） */
+    faq?: { name: string; text: string }[];
+    howTo?: { name: string; text: string }[];
   };
 }
 

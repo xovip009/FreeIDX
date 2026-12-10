@@ -30,8 +30,8 @@ function rules(): SqlRule[] {
     { test: /SELECT .*FROM bbs_post p JOIN bbs_thread/, rows: () => [{ pid: 11, isfirst: 0 }] },
   ];
 }
-function makeEnv() {
-  const { db, calls } = fakeD1Sql(rules());
+function makeEnv(over: SqlRule[] = []) {
+  const { db, calls } = fakeD1Sql([...over, ...rules()]);
   return { env: { JWT_SECRET: SECRET, SITE_URL: 'http://localhost', DB: db, CACHE: fakeKv(), FILES: {} } as never, calls };
 }
 async function token() {
@@ -58,6 +58,49 @@ describe('后台数据导出（M1）', () => {
     expect(res.headers.get('content-type')).toContain('text/csv');
     const text = await res.text();
     expect(text.split('\r\n')[0]).toContain('uid');
+  });
+
+  it('CSV 防公式注入：= / + / - / @ / 制表 / 回车 前置单引号，含逗号字段仍正确转义', async () => {
+    const e = makeEnv([
+      {
+        test: /SELECT uid,.*FROM bbs_user ORDER BY uid DESC/,
+        rows: () => [{
+          uid: 9,
+          username: '=HYPERLINK("http://evil","click")',
+          nickname: '+cmd',
+          create_ip: 167772161,
+        }],
+      },
+      {
+        test: /SELECT .*FROM bbs_thread ORDER BY tid DESC/,
+        rows: () => [{ tid: 5, subject: '@SUM(1,2),普通' }],
+      },
+    ]);
+    const users = await app.request('/api/admin/export/users?format=csv', { headers: await headers() }, e.env);
+    const usersCsv = await users.text();
+    // 用制表符/回车开头的字段同样被中和；普通字段（uid/email 常规值）保持原样
+    expect(usersCsv).toContain(`"'=HYPERLINK(""http://evil"",""click"")"`);
+    expect(usersCsv).toContain(`,'+cmd,`);
+    expect(/(^|,)=HYPERLINK/.test(usersCsv)).toBe(false);
+
+    // 负数 / 制表符 / 回车开头同样被中和
+    const values = ['-123', '\tcmd', '\rsum'];
+    let i = 0;
+    const weird = makeEnv([{ test: /SELECT uid,.*FROM bbs_user ORDER BY uid DESC/, rows: () => [{ uid: 9, username: values[i++ % values.length] }] }]);
+    for (const v of values) {
+      const csv = await (await app.request('/api/admin/export/users?format=csv', { headers: await headers() }, weird.env)).text();
+      expect(csv).toContain(`'${v}`);
+    }
+
+    const threads = await app.request('/api/admin/export/threads?format=csv', { headers: await headers() }, e.env);
+    const threadsCsv = await threads.text();
+    expect(threadsCsv).toContain(`"'@SUM(1,2),普通"`);
+
+    // 常规导出不变：无危险首字符的值不被加引号/前缀
+    const plain = makeEnv();
+    const plainCsv = await (await app.request('/api/admin/export/users?format=csv', { headers: await headers() }, plain.env)).text();
+    expect(plainCsv).toContain(',u9,');
+    expect(plainCsv).not.toContain(`,'u9,`);
   });
 
   it('主题导出 fid 过滤：WHERE fid=? 生效', async () => {

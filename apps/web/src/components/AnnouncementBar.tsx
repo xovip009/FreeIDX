@@ -3,12 +3,14 @@
  *  - 数据：随 bootstrap 下发（`BootstrapPayload.announcements`，isshow=1、aid 倒序 ≤10 条）。
  *    原先是独立的 GET /api/announcements —— 游客首访时该请求还没拿到 csrf Cookie、边缘缓存必 miss，
  *    等于为一条装饰性公告条付一次冷启动 D1 查询。
- *  - 单条静默展示；多条 4s 垂直轮播（hover 暂停），右侧 n/m 指示 + 关闭按钮（本页会话内隐藏）。
+ *  - 单条静默展示；多条 4s 垂直轮播（hover 暂停 + 显式暂停/继续钮），右侧 n/m 指示 + 关闭按钮（本页会话内隐藏）；
+ *    页面隐藏即暂停，prefers-reduced-motion 下默认暂停且无过渡。
  *  - 样式：浅蓝提示条（rgba(41,151,247,.1) 底 + 主蓝「公告」徽标），与站内提示条同族。
  */
 import { useEffect, useState } from 'react';
 import { useAuth } from '../store/auth';
 import { useT } from '../lib/i18n';
+import { useMediaQuery } from '../hooks/useMediaQuery';
 import { Icon } from './icons';
 
 const ROTATE_MS = 4000;
@@ -18,16 +20,29 @@ export function AnnouncementBar() {
   const list = useAuth((s) => s.announcements);
   const loaded = useAuth((s) => s.loaded);
   const [idx, setIdx] = useState(0);
-  const [paused, setPaused] = useState(false);
+  const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
+  /** 首值跟随系统减少动态偏好；之后由用户显式接管 */
+  const [manualPaused, setManualPaused] = useState(reducedMotion);
+  const [hoverPaused, setHoverPaused] = useState(false);
+  const paused = manualPaused || hoverPaused;
   const [closed, setClosed] = useState(false);
 
   const count = list.length;
 
   useEffect(() => {
     if (count < 2 || paused) return;
-    const t = setInterval(() => setIdx((i) => (i + 1) % count), ROTATE_MS);
-    return () => clearInterval(t);
+    const timer = setInterval(() => setIdx((i) => (i + 1) % count), ROTATE_MS);
+    return () => clearInterval(timer);
   }, [count, paused]);
+
+  /* 页面切到后台立即停表；回到前台不自动续播，交给显式按钮决定 */
+  useEffect(() => {
+    const onVisibility = (): void => {
+      if (document.hidden) setManualPaused(true);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
 
   useEffect(() => {
     if (idx >= count) setIdx(0);
@@ -42,8 +57,8 @@ export function AnnouncementBar() {
       role="region"
       aria-label={t('system_announcement')}
       className="mb-2 flex items-center gap-2.5 rounded-[6px] bg-[rgba(0,132,255,0.08)] px-4 py-2.5 text-foreground"
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
+      onMouseEnter={() => setHoverPaused(true)}
+      onMouseLeave={() => setHoverPaused(false)}
     >
       <span className="flex shrink-0 items-center gap-1.5">
         <span className="inline-flex items-center rounded-[3px] bg-brand px-1.5 py-0.5 text-xs leading-none font-medium text-white">{t('announcement')}</span>
@@ -51,7 +66,7 @@ export function AnnouncementBar() {
       </span>
       {/* 轮播视口：固定一行高，轨道整体上移逐条切换 */}
       <div className="relative h-6 min-w-0 flex-1 overflow-hidden">
-        <div className="transition-transform duration-500 ease-out" style={{ transform: `translateY(-${idx * 1.5}rem)` }}>
+        <div className={reducedMotion ? '' : 'transition-transform duration-500 ease-out'} style={{ transform: `translateY(-${idx * 1.5}rem)` }}>
           {list.map((a) => (
             <p key={a.aid} className="h-6 truncate leading-6 text-sm" title={a.message}>
               {a.message}
@@ -63,6 +78,18 @@ export function AnnouncementBar() {
         <span className="shrink-0 text-xs tabular-nums text-zh-grey">
           {idx + 1}/{count}
         </span>
+      )}
+      {count > 1 && (
+        <button
+          type="button"
+          aria-label={t('pause')}
+          aria-pressed={manualPaused}
+          title={t('pause')}
+          className="shrink-0 text-zh-grey transition-colors hover:text-brand"
+          onClick={() => setManualPaused((p) => !p)}
+        >
+          <Icon name={manualPaused ? 'play_arrow' : 'pause'} className="size-4" />
+        </button>
       )}
       <button
         type="button"

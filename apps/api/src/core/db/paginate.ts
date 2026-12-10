@@ -37,8 +37,11 @@ export function cursorCond(o: CursorOpts): CursorSql {
   };
 }
 
+/** 浅分页允许的最大页码：深页 OFFSET 空扫会按扫描行数计 D1 rows_read，必须钳制 */
+export const SHALLOW_PAGE_MAX = 100;
+
 /** 浅分页 OFFSET 片段（仅 page<=100 级浅页允许，深页必须走 cursorCond） */
 export function shallowOffset(page: number, size: number): { sql: string; params: number[] } {
-  const p = Math.max(1, page);
+  const p = Math.min(SHALLOW_PAGE_MAX, Math.max(1, page));
   return { sql: 'LIMIT ? OFFSET ?', params: [size, (p - 1) * size] };
 }

@@ -453,21 +453,29 @@ export async function revokeForPostDelete(core: Core, entries: RevokeEntry[]): P
 /**
  * 精华变更差额结算（tt_credits）：
  * 结算额 = 新级别奖励 − 旧级别奖励（三币种各算，可为负；级别 0 视为全 0）。
- * biz_key 带随机尾缀：精华可反复升降，同一 (tid, 级别) 组合会重复出现，不能使用固定幂等键。
- * N 条合并为一次 DB.batch —— N 个子请求降为 1（§7）。
- * 随机幂等尾缀逐条生成，保持「精华可反复升降」的既有行为。
+ * 幂等键必须确定性：此前用 `Math.random()` 尾缀，唯一索引形同虚设——并发/重复提交同一变更
+ * 各生成不同键，差额被重复发放（双花）。现用 `digest:tid:before:after:ts`，ts 为版务请求开始时刻
+ * （秒级、同一次请求内所有条目共用）：
+ *  - 同一逻辑操作（同 tid、同 before→after、同请求 ts）键相同 → point_log 唯一索引保证只发一次；
+ *  - 不同操作（不同 ts 或不同 before/after，含反复升降级）键不同 → 仍能分别结算。
+ * 并发请求在同一秒基于同一 before 快照提交同一目标级别时键相同，第二次 INSERT 撞唯一索引整批
+ * 回滚，杜绝双花；跨秒并发窗口极窄（需前一请求读快照后超过 1s 才落库），由调用方在请求开始
+ * 读取 before 快照的语义约束。N 条合并为一次 DB.batch —— N 个子请求降为 1（§7）。
+ * A5 补充：调用方（mod/routes）已把 before 写成 CAS 条件 `UPDATE bbs_thread SET digest=? WHERE
+ * tid=? AND digest=?`，只把 changes>0 的 before/after 传进来；因此不同 after 的并发提交不会
+ * 各自生成不同幂等键而双花——败者的结算在 CAS 阶段就被整条放弃。
  */
 export async function settleDigestChanges(
   core: Core,
   items: { uid: number; tid: number; before: number; after: number }[],
+  ts: number = Math.floor(Date.now() / 1000),
 ): Promise<void> {
   const rules = await loadCreditsRules(core.cache, core.db);
   const val = (digest: number, kind: 'exp' | 'gold' | 'rmb'): number =>
     digest >= 1 && digest <= 3 ? Number(rules[`digest${digest}_${kind}`] ?? 0) : 0;
-  const ts = Math.floor(Date.now() / 1000);
   const stmts: Stmt[] = [];
   for (const o of items) {
-    const bizKey = `digest:${o.tid}:${ts}:${Math.random().toString(36).slice(2, 6)}`;
+    const bizKey = `digest:${o.tid}:${o.before}:${o.after}:${ts}`;
     const deltas: [number, number][] = [
       [1, val(o.after, 'exp') - val(o.before, 'exp')],
       [2, val(o.after, 'gold') - val(o.before, 'gold')],

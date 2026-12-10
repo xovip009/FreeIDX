@@ -13,8 +13,9 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AdminKey } from '@freeidx/shared';
-import { getMaintR2Status, resetMaintR2, startMaintR2, stepMaintR2 } from '../api';
+import { getMaintR2Status, getWidePending, putWideWebp, rebuildSeo, resetMaintR2, startMaintR2, stepMaintR2, type SeoRebuildProgress } from '../api';
 import type { MaintR2State, MaintR2Status } from '../types';
+import { fileToWebpWide } from '../../lib/image';
 import { useAdminT } from '../t';
 import { apiErrorMessage } from '../../lib/errors';
 import { Icon } from '../../components/icons';
@@ -36,6 +37,10 @@ export function R2MaintenancePage() {
   const [flash, setFlash] = useState<Flash | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{ prefix: string; hits: number } | null>(null);
+  /** B2 存量 SEO 静态页回填进度 */
+  const [seoProgress, setSeoProgress] = useState<SeoRebuildProgress | null>(null);
+  /** C1 存量附件中尺寸回填进度 */
+  const [wideProgress, setWideProgress] = useState<{ cursor: number; done: boolean; scanned: number; created: number; failed: number } | null>(null);
 
   // 卸载后停止推进：advance() 单次最多 20 个请求，离开页面后不应继续打接口/setState
   const mountedRef = useRef(true);
@@ -168,6 +173,83 @@ export function R2MaintenancePage() {
   const prefixLabel = (p: string): string =>
     t(PREFIX_LABEL.find((x) => x.prefix === p)?.textKey ?? 'admin_maint_r2', p);
 
+  /** SEO 回填：单次点击推进一批（服务端批 20、上限 50），显示游标与完成态 */
+  const doSeoRebuild = async (reset: boolean): Promise<void> => {
+    setBusy(`seo:${reset ? 'reset' : 'step'}`);
+    setFlash(null);
+    try {
+      const r = await rebuildSeo(reset ? { reset: true, limit: 20 } : { limit: 20 });
+      if (mountedRef.current) setSeoProgress(r);
+      if (r.skipped) {
+        setFlash({ tone: 'warn', text: t('admin_seo_rebuild_skipped', '对象存储不可用，无法回填') });
+      } else if (r.done) {
+        setFlash({ tone: 'ok', text: t('admin_seo_rebuild_done', '回填完成：共 {n} 个主题', { n: r.total }) });
+      }
+    } catch (e) {
+      setFlash({ tone: 'warn', text: apiErrorMessage(e) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** C1 附件中尺寸回填：拉取缺失列表 → 浏览器 canvas 缩放成 800px WebP → 服务端校验落盘；批 5 有界并发 */
+  const doWideBackfill = async (): Promise<void> => {
+    setBusy('wide:step');
+    setFlash(null);
+    try {
+      const pending = await getWidePending(wideProgress?.done ? 0 : (wideProgress?.cursor ?? 0), 20);
+      if (pending.skipped) {
+        setFlash({ tone: 'warn', text: t('admin_wide_skipped', '对象存储不可用，无法回填') });
+        return;
+      }
+      let created = 0;
+      let failed = 0;
+      for (let i = 0; i < pending.list.length; i += 5) {
+        if (!mountedRef.current) break;
+        const group = pending.list.slice(i, i + 5);
+        const results = await Promise.all(
+          group.map(async (aid) => {
+            try {
+              const res = await fetch(`/api/attachments/${aid}/preview`, { credentials: 'include' });
+              if (!res.ok) return false;
+              const blob = await res.blob();
+              const file = new File([blob], `aid-${aid}`, { type: blob.type || 'image/png' });
+              const webp = await fileToWebpWide(file);
+              if (!webp) return false;
+              const buf = await webp.arrayBuffer();
+              const bytes = new Uint8Array(buf);
+              let binary = '';
+              for (const b of bytes) binary += String.fromCharCode(b);
+              const r = await putWideWebp(aid, btoa(binary));
+              return r.ok;
+            } catch {
+              return false;
+            }
+          }),
+        );
+        for (const ok of results) {
+          if (ok) created++;
+          else failed++;
+        }
+      }
+      const next = {
+        cursor: pending.cursor,
+        done: pending.done,
+        scanned: (wideProgress?.scanned ?? 0) + pending.list.length,
+        created: (wideProgress?.created ?? 0) + created,
+        failed: (wideProgress?.failed ?? 0) + failed,
+      };
+      if (mountedRef.current) setWideProgress(next);
+      if (pending.done) {
+        setFlash({ tone: 'ok', text: t('admin_wide_done', '中尺寸图回填完成：成功 {ok}、失败 {fail}', { ok: next.created, fail: next.failed }) });
+      }
+    } catch (e) {
+      setFlash({ tone: 'warn', text: apiErrorMessage(e) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const stateText = (st: MaintR2State | null): { tone: 'secondary' | 'info' | 'success' | 'warning'; text: string } => {
     if (!st) return { tone: 'secondary', text: t('admin_maint_r2_idle', '未开始') };
     if (st.mode === 'scan') {
@@ -256,6 +338,52 @@ export function R2MaintenancePage() {
             );
           })}
         </Table>
+      </Card>
+
+      <Card title={t('admin_seo_rebuild_title', '存量 SEO 静态页回填')}>
+        <div className="space-y-2 text-sm">
+          <p className="text-muted">{t('admin_seo_rebuild_hint', '按主题分批重建搜索引擎静态页（每批 20 条，含面包屑与结构化数据）；未过审主题顺带清除旧产物。进度保存在服务端，刷新页面不丢。')}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="default" loading={busy === 'seo:step'} onClick={() => void doSeoRebuild(false)}>
+              {seoProgress?.done ? t('admin_seo_rebuild_finished', '已回填完成') : t('admin_seo_rebuild_step', '回填一批')}
+            </Button>
+            <Button size="sm" variant="default" loading={busy === 'seo:reset'} onClick={() => void doSeoRebuild(true)}>
+              {t('admin_seo_rebuild_reset', '从头开始')}
+            </Button>
+            {seoProgress && !seoProgress.skipped && (
+              <span className="text-xs text-muted-2">
+                {t('admin_seo_rebuild_progress', '游标 {cursor} · 本批 {n} · 累计 {total} · {state}', {
+                  cursor: seoProgress.cursor,
+                  n: seoProgress.lastCount,
+                  total: seoProgress.total,
+                  state: seoProgress.done ? t('admin_seo_rebuild_done', '回填完成') : t('admin_seo_rebuild_pending', '待继续'),
+                })}
+              </span>
+            )}
+          </div>
+        </div>
+      </Card>
+
+      <Card title={t('admin_wide_title', '存量图片中尺寸回填')}>
+        <div className="space-y-2 text-sm">
+          <p className="text-muted">{t('admin_wide_hint', '为旧附件补生成 800px WebP 中尺寸图，供正文响应式图片使用；已在用新上传的附件会跳过。缩放在浏览器完成，每批最多 20 个、批内并发 5。')}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="default" loading={busy === 'wide:step'} onClick={() => void doWideBackfill()}>
+              {wideProgress?.done ? t('admin_wide_finished', '已回填完成') : t('admin_wide_step', '回填一批')}
+            </Button>
+            {wideProgress && (
+              <span className="text-xs text-muted-2">
+                {t('admin_wide_progress', '游标 {cursor} · 扫描 {scanned} · 成功 {ok} · 失败 {fail} · {state}', {
+                  cursor: wideProgress.cursor,
+                  scanned: wideProgress.scanned,
+                  ok: wideProgress.created,
+                  fail: wideProgress.failed,
+                  state: wideProgress.done ? t('admin_wide_done_short', '完成') : t('admin_seo_rebuild_pending', '待继续'),
+                })}
+              </span>
+            )}
+          </div>
+        </div>
       </Card>
 
       <Card title={t('admin_maint_r2_note_title', '判定口径与安全边界')}>

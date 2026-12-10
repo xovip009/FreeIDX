@@ -103,8 +103,9 @@ export async function postPurgeStmts(db: D1b, pid: number): Promise<{ stmts: Stm
     if (last) {
       stmts.push(
         db
-          .prepare('UPDATE bbs_thread SET lastpid = ?, lastuid = ?, last_date = ?, lastusername = (SELECT username FROM bbs_user WHERE uid = ?) WHERE tid = ?')
-          .bind(Number(last.pid), Number(last.uid), Number(last.create_date), Number(last.uid), tid) as unknown as Stmt,
+          // B2 单调守卫：读+判之后、batch 执行之前若有更新的回帖抢先覆盖 lastpid，本次回退必须失效。
+          .prepare('UPDATE bbs_thread SET lastpid = ?, lastuid = ?, last_date = ?, lastusername = (SELECT username FROM bbs_user WHERE uid = ?) WHERE tid = ? AND lastpid = ?')
+          .bind(Number(last.pid), Number(last.uid), Number(last.create_date), Number(last.uid), tid, pid) as unknown as Stmt,
       );
     } else {
       // 无剩余过审回帖 → 尾列回退到首帖（与主题创建时 lastpid=firstpid 同口径）
@@ -117,8 +118,8 @@ export async function postPurgeStmts(db: D1b, pid: number): Promise<{ stmts: Stm
       if (first) {
         stmts.push(
           db
-            .prepare('UPDATE bbs_thread SET lastpid = ?, lastuid = ?, last_date = ?, lastusername = (SELECT username FROM bbs_user WHERE uid = ?) WHERE tid = ?')
-            .bind(Number(first.pid), Number(first.uid), Number(first.create_date), Number(first.uid), tid) as unknown as Stmt,
+            .prepare('UPDATE bbs_thread SET lastpid = ?, lastuid = ?, last_date = ?, lastusername = (SELECT username FROM bbs_user WHERE uid = ?) WHERE tid = ? AND lastpid = ?')
+            .bind(Number(first.pid), Number(first.uid), Number(first.create_date), Number(first.uid), tid, pid) as unknown as Stmt,
         );
       }
     }
@@ -214,6 +215,11 @@ export async function userPurgeStmts(db: D1b, uid: number): Promise<{ stmts: Stm
     // B4：会话与通知——bbs_session 虽有 5min GC 兜底仍显式清理；bbs_notice 无 GC，不删则永久悬挂
     db.prepare('DELETE FROM bbs_session WHERE uid = ?').bind(uid) as unknown as Stmt,
     db.prepare('DELETE FROM bbs_notice WHERE recvuid = ? OR fromuid = ?').bind(uid, uid) as unknown as Stmt,
+    // A3：MCP 令牌与调用审计无 GC 路径，用户硬删后永久悬挂；尤其 token_hash 留库有复用风险。
+    // 积分流水/订单/充电记录按财务审计口径保留（维护任务亦永不清理此类表，见 maintenance.ts 顶部约定），
+    // 避免为 3 条附加值把本就接近 50 条硬预算的用户删除请求顶穿。
+    db.prepare('DELETE FROM bbs_mcp_token WHERE uid = ?').bind(uid) as unknown as Stmt,
+    db.prepare('DELETE FROM bbs_mcp_audit WHERE uid = ?').bind(uid) as unknown as Stmt,
     db.prepare('DELETE FROM bbs_user WHERE uid = ?').bind(uid) as unknown as Stmt,
   );
 

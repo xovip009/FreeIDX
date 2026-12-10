@@ -269,7 +269,8 @@ export function SettingPage() {
         items={SETTING_TABS.map((x) => ({ k: x.k, to: x.to, text: t(x.textKey, x.fallback) }))}
       />
       {save.flash && <Alert tone={save.flash.tone}>{save.flash.text}</Alert>}
-      <Card>
+      {/* 标题走 Card 卡头（v2.6.10 吸顶）；本页为长表单，滚动时卡头保持可见 */}
+      <Card title={t('admin_site_setting', '站点设置')}>
         <SettingField
           label={t('sitename', '站点名称')}
           htmlFor="s-sitename"

@@ -10,7 +10,7 @@ import type {
   RegisterReq,
   ThreadListItem,
 } from '@freeidx/shared';
-import { Code, createFrontTranslator, DEFAULT_LOCALE, type FrontKey } from '@freeidx/shared';
+import { Code, createFrontTranslator, DEFAULT_LOCALE, md5Hex, type FrontKey } from '@freeidx/shared';
 import { getLoadedBundle } from '@freeidx/shared/i18n/bundles';
 
 export class ApiError extends Error {
@@ -172,6 +172,9 @@ export interface LoginResult {
   username: string;
   avatar: number;
   upgradeNeeded: boolean;
+  /** A1：口令通过但需二步校验时，响应仅含此票据 + mfaRequired，前端转二步表单 */
+  mfaRequired?: boolean;
+  ticket?: string;
 }
 export interface RegisterResult {
   uid: number;
@@ -222,6 +225,34 @@ export function register(req: RegisterReq): Promise<RegisterResult> {
 export function logout(): Promise<unknown> {
   return apiSend('DELETE', '/api/auth/logout');
 }
+
+/* ---------------- A 组：两步验证 / 登录设备管理 ---------------- */
+export interface MfaSetup {
+  secret: string;
+  uri: string;
+}
+export interface MfaStatus {
+  enabled: boolean;
+  recoveryCount?: number;
+}
+export function mfaVerify(ticket: string, code: string): Promise<LoginResult> {
+  return apiSend<LoginResult>('POST', '/api/auth/mfa/verify', { ticket, code });
+}
+export function mfaSetup(): Promise<MfaSetup> {
+  return apiSend<MfaSetup>('POST', '/api/auth/mfa/setup', {});
+}
+export function mfaEnable(code: string): Promise<{ recoveryCodes: string[] }> {
+  return apiSend<{ recoveryCodes: string[] }>('POST', '/api/auth/mfa/enable', { code });
+}
+export function mfaDisable(password: string, code: string): Promise<unknown> {
+  return apiSend('POST', '/api/auth/mfa/disable', { password: md5Hex(password), code });
+}
+export function mfaStatus(): Promise<MfaStatus> {
+  return apiGet<MfaStatus>('/api/auth/mfa/status');
+}
+export function mfaRegenerateRecovery(password: string, code: string): Promise<{ recoveryCodes: string[] }> {
+  return apiSend<{ recoveryCodes: string[] }>('POST', '/api/auth/mfa/recovery/regenerate', { password: md5Hex(password), code });
+}
 export function sendEmailCode(req: { scene: string; email: string; turnstileToken?: string }): Promise<unknown> {
   return apiSend('POST', '/api/auth/email-code', req);
 }
@@ -255,17 +286,20 @@ export function modThreads(req: ModThreadsReq): Promise<{ count: number; results
 /** 附件上传走 multipart：File → FormData，返回 aid + 预览 URL（图片插入正文用 /api/attachments/:aid/preview） */
 export function uploadAttachment(
   file: File,
-  opts?: { isImage?: boolean; width?: number; height?: number; thumb?: Blob | null },
+  opts?: { isImage?: boolean; width?: number; height?: number; thumb?: Blob | null; wide?: Blob | null; name?: string },
 ): Promise<UploadResult> {
   const form = new FormData();
   form.append('file', file);
-  form.append('name', file.name);
+  /* name 可覆盖（C1：原图转 WebP 后文件名后缀同步改为 .webp，避免另存为名不副实） */
+  form.append('name', opts?.name ?? file.name);
   form.append('is_image', opts?.isImage ? '1' : '0');
   if (opts?.width) form.append('width', String(opts.width));
   if (opts?.height) form.append('height', String(opts.height));
   /* 列表缩略图（可选，见 lib/image 的 fileToWebpThumb）：服务端校验 WebP 魔数后另存一个对象；
      不带也完全正常——列表会回退原图（存量附件同理）。 */
   if (opts?.thumb) form.append('thumb', opts.thumb, 'thumb.webp');
+  /* B1 中尺寸（可选）：服务端校验 WebP 魔数后另存对象，供正文 srcset 选用；缺失回退原图。 */
+  if (opts?.wide) form.append('wide', opts.wide, 'wide.webp');
   return apiSendForm<UploadResult>('POST', '/api/attachments', form);
 }
 
@@ -302,8 +336,23 @@ export function fetchMyReplies(beforePid?: number): Promise<UserReplyPage> {
 }
 
 /** 改密（§8.4）：入参为前端预哈希 md5(明文)，与 login/register 口径一致 */
-export function changePassword(req: { oldPassword: string; newPassword: string }): Promise<unknown> {
+export function changePassword(req: { oldPassword: string; newPassword: string; passwordScore?: number }): Promise<unknown> {
   return apiSend('POST', '/api/user/password', req);
+}
+
+/** 修改昵称（0037）：用户名由注册时确定且全局唯一，本接口只改可重复、可自助修改的显示名。 */
+export function saveNickname(nickname: string): Promise<unknown> {
+  return apiSend('POST', '/api/user/nickname', { nickname });
+}
+
+/** B3 内容举报（tid 主题 / pid 回帖，pid=0 表示整主题） */
+export function submitReport(tid: number, pid: number, reason: string): Promise<unknown> {
+  return apiSend('POST', '/api/moderation/report', { tid, pid, reason });
+}
+
+/** B3 屏蔽用户：返回当前是否已屏蔽（toggle 语义） */
+export function toggleBlock(uid: number): Promise<{ blocked: boolean }> {
+  return apiSend('POST', `/api/moderation/block/${uid}`);
 }
 
 export function toggleLike(tid: number): Promise<{ likes: number; liked: boolean }> {
@@ -327,8 +376,12 @@ interface FavoritePage {
   size: number;
   nextCursor?: number;
 }
-export function fetchMyFavorites(beforeRowid?: number): Promise<FavoritePage> {
-  return apiGet<FavoritePage>(`/api/my/favorites${beforeRowid ? `?before_rowid=${beforeRowid}` : ''}`);
+export function fetchMyFavorites(beforeRowid?: number, groupId = 0): Promise<FavoritePage> {
+  const p = new URLSearchParams();
+  if (beforeRowid) p.set('before_rowid', String(beforeRowid));
+  if (groupId > 0) p.set('group_id', String(groupId));
+  const s = p.toString();
+  return apiGet<FavoritePage>(`/api/my/favorites${s ? `?${s}` : ''}`);
 }
 
 /** 我赞过的主题（游标口径与收藏一致） */
@@ -506,8 +559,8 @@ export interface RankListData {
   list: RankListRow[];
 }
 
-/** 首页右栏主题榜：range all=总排行（全站浏览量倒序）/ week=周排行（最近一周创建） */
-export function getRankThreads(range: 'all' | 'week', limit = 10): Promise<{ list: RankThreadItem[] }> {
+/** 首页右栏主题榜：range all=总排行 / day=日排行 / week=周排行 / month=月排行（后三档按最近 N 天创建） */
+export function getRankThreads(range: 'all' | 'day' | 'week' | 'month', limit = 10): Promise<{ list: RankThreadItem[] }> {
   return apiGet<{ list: RankThreadItem[] }>(`/api/rank/threads?range=${range}&limit=${limit}`);
 }
 /** 首页右栏用户榜：new 新会员 / active 活跃榜 / posts 帖子榜 / wealth 财富榜 */
@@ -527,6 +580,30 @@ export function getRankForum(fid: number, limit = 10): Promise<{ list: RankThrea
  * 附件下载（付费附件走此入口：allowdown + 积分扣减在服务端强校验，业务错误保持 HTTP 200 + 信封）。
  * blob 触发浏览器保存；文件名取 RFC 5987 filename*（UTF-8 精确），缺失回退 aid。
  */
+/** B1 个人数据导出：下载当前用户的某类数据（CSV/JSON），沿用附件下载的超时与会话失效口径 */
+export async function downloadMyData(type: 'threads' | 'posts' | 'messages' | 'drafts', format: 'csv' | 'json'): Promise<void> {
+  const res = await request(`/api/my/export?type=${type}&format=${format}`, { credentials: 'include' }, DOWNLOAD_TIMEOUT_MS);
+  const ct = res.headers.get('content-type') ?? '';
+  if (ct.includes('application/json') && format === 'csv') {
+    // CSV 请求若返回信封（未登录/频控），按业务码提示
+    const body = (await res.json()) as ApiEnvelope;
+    if (body.code === Code.NOT_LOGIN) sessionExpiredNotify?.();
+    throw new ApiError(body.code, body.message || uiT('download_failed'));
+  }
+  if (!res.ok) throw new ApiError(res.status, uiT('download_failed'));
+  const blob = await res.blob();
+  const dispo = res.headers.get('content-disposition') ?? '';
+  const m = /filename="([^"]+)"/i.exec(dispo);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = m?.[1] ?? `freeidx-my-${type}-page1.${format}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 export async function downloadAttachment(aid: number): Promise<void> {
   const res = await request(`/api/attachments/${aid}/download`, { credentials: 'include' }, DOWNLOAD_TIMEOUT_MS);
   const ct = res.headers.get('content-type') ?? '';
@@ -595,7 +672,16 @@ interface MyCreditsData {
   golds: number;
   rmbs: number;
   progress: number;
+  badges?: BadgeView[];
   trade: { convertExchange: boolean; exchangeN: number; exchangeC: number; min: number };
+}
+/** 用户徽章（A4）：由服务端按 threads/posts/credits/logins/签到天数推导 */
+export interface BadgeView {
+  id: string;
+  goal: number;
+  value: number;
+  unlocked: boolean;
+  percent: number;
 }
 export function getMyCredits(): Promise<MyCreditsData> {
   return apiGet<MyCreditsData>('/api/me/credits');
@@ -710,15 +796,25 @@ export function uiT(key: FrontKey, params?: Record<string, string | number>): st
   return createFrontTranslator(bundle)(key, params);
 }
 
+/** Intl.DateTimeFormat 构造很贵；按当前 UI locale 缓存实例，切语言时各自建一次 */
+const FMT_DATE_OPTIONS: Intl.DateTimeFormatOptions = {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+};
+const dateFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
 export function fmtDate(ts: number): string {
   if (!ts) return '';
-  return new Intl.DateTimeFormat(uiLocale(), {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(new Date(ts * 1000));
+  const locale = uiLocale();
+  let formatter = dateFormatterCache.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, FMT_DATE_OPTIONS);
+    dateFormatterCache.set(locale, formatter);
+  }
+  return formatter.format(new Date(ts * 1000));
 }
 
 /** 无符号整数 → 点分 IPv4（long2ip 语义，0 → '0.0.0.0'；帖子楼层 IP 展示用） */
@@ -838,6 +934,78 @@ export function redeemOrder(orderNo: string, code: string): Promise<{ order_no: 
   return apiSend<{ order_no: string; status: string }>('POST', `/api/orders/${encodeURIComponent(orderNo)}/redeem`, { code });
 }
 
+/** D1 会话设备管理：列出本人登录设备（sid 仅前 8 位），可踢出单台设备。 */
+export interface MySession { short: string; current: boolean; url: string; useragent: string; last_date: number }
+export function fetchMySessions(): Promise<{ list: MySession[] }> {
+  return apiGet<{ list: MySession[] }>('/api/my/sessions');
+}
+export function revokeMySession(short: string): Promise<void> {
+  return apiSend<void>('DELETE', `/api/my/sessions/${encodeURIComponent(short)}`);
+}
+
+/** C3 邮件周报订阅：查询/开关本人订阅状态（存 bbs_kv，服务端按周发送） */
+/** C3 内容合集 / 专题（公开读） */
+export interface CollectionItem {
+  id: number; name: string; slug: string; intro: string; tids: number[];
+  sort: number; enabled: boolean; createDate: number; updateDate: number;
+}
+export interface CollectionThread {
+  tid: number; subject: string; brief: string; lastDate: number; username: string;
+}
+export const fetchCollections = () => apiGet<{ list: CollectionItem[] }>('/api/collections');
+export const fetchCollection = (slug: string, page = 1) =>
+  apiGet<CollectionItem & { threads: CollectionThread[]; page: number; size: number; total: number; totalPage: number }>(
+    `/api/collections/${encodeURIComponent(slug)}?page=${page}`,
+  );
+
+export function fetchDigestSub(): Promise<{ subscribed: boolean }> {
+  return apiGet<{ subscribed: boolean }>('/api/my/digest-sub');
+}
+export function setDigestSub(subscribed: boolean): Promise<{ subscribed: boolean }> {
+  return apiSend<{ subscribed: boolean }>('PUT', '/api/my/digest-sub', { subscribed });
+}
+
+/** C1 即时邮件通知订阅（默认关） */
+export const fetchMailNotify = (): Promise<{ subscribed: boolean }> => apiGet<{ subscribed: boolean }>('/api/my/mail-notify');
+export const setMailNotify = (subscribed: boolean): Promise<{ subscribed: boolean }> =>
+  apiSend<{ subscribed: boolean }>('PUT', '/api/my/mail-notify', { subscribed });
+
+/** A3 收藏分组：列出/建/删分组，给某收藏归类；收藏列表用 group_id 过滤。 */
+export interface FavoriteGroup { id: number; name: string; count: number }
+export function fetchFavoriteGroups(): Promise<{ list: FavoriteGroup[] }> {
+  return apiGet<{ list: FavoriteGroup[] }>('/api/my/favorite-groups');
+}
+export function createFavoriteGroup(name: string): Promise<{ id: number; name: string }> {
+  return apiSend<{ id: number; name: string }>('POST', '/api/my/favorite-groups', { name });
+}
+export function deleteFavoriteGroup(id: number): Promise<{ id: number }> {
+  return apiSend<{ id: number }>('DELETE', `/api/my/favorite-groups/${id}`);
+}
+export function setFavoriteGroup(tid: number, groupId: number): Promise<{ tid: number; group_id: number }> {
+  return apiSend<{ tid: number; group_id: number }>('POST', `/api/my/favorites/${tid}/group`, { group_id: groupId });
+}
+
+/** A1 私信会话：会话列表 / 消息（nid 倒序游标） / 发送。 */
+export interface PmConversation {
+  cid: number; peer: number; lastDate: number; summary: string; outgoing: boolean; unread: number;
+}
+export interface PmMessage { nid: number; fromuid: number; outgoing: boolean; message: string; date: number }
+export function fetchPmConversations(): Promise<{ list: PmConversation[] }> {
+  return apiGet<{ list: PmConversation[] }>('/api/my/pm/conversations');
+}
+export function fetchPmMessages(cid: number, beforeNid?: number): Promise<{ list: PmMessage[]; nextCursor?: number }> {
+  const q = beforeNid ? `?before_nid=${beforeNid}` : '';
+  return apiGet<{ list: PmMessage[]; nextCursor?: number }>(`/api/my/pm/conversations/${cid}/messages${q}`);
+}
+export function sendPmThread(uid: number, message: string): Promise<{ cid: number; nid: number; uid: number }> {
+  return apiSend<{ cid: number; nid: number; uid: number }>('POST', '/api/my/pm/conversations', { uid, message });
+}
+
+/** 卡密直达兑换（需登录）：凭卡密一步开通会员，无需先下单。返回订单号与套餐信息。 */
+export function redeemCardDirect(code: string): Promise<{ order_no: string; status: string; plan_id: number; plan_name: string }> {
+  return apiSend<{ order_no: string; status: string; plan_id: number; plan_name: string }>('POST', '/api/card/redeem', { code });
+}
+
 /** 后台列表的日期列口径：YYYY-MM-DD（date('Y-m-d') 格式），空值给 0000-00-00 */
 export function fmtDay(ts: number): string {
   if (!ts) return '0000-00-00';
@@ -880,7 +1048,8 @@ export async function aiChatStream(
     {
       method: 'POST',
       credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
+      // D2：/ai/chat 纳入 CSRF 后必须携带双提交令牌（apiSend 自动带，流式这里显式补）
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken() },
       body: JSON.stringify({ ...payload, stream: true }),
       ...(opts?.signal ? { signal: opts.signal } : {}),
     },
@@ -943,3 +1112,20 @@ export async function aiChatStream(
   }
   return { text: full, charged };
 }
+
+/** A2 每日任务：今日定义 + 进度 + 领取态（登录） */
+export interface DailyTaskItem {
+  key: 'thread' | 'reply' | 'checkin';
+  target: number;
+  reward: number;
+  progress: number;
+  done: boolean;
+  claimed: boolean;
+}
+export const getDailyTasks = () =>
+  apiGet<{ day: number; list: DailyTaskItem[] }>('/api/my/tasks');
+export const claimDailyTask = (key: string) =>
+  apiSend<{ granted: boolean; reward: number }>('POST', `/api/my/tasks/${encodeURIComponent(key)}/claim`);
+/** A4 帖子打赏（经验值，档位 1/5/10/50/100） */
+export const tipThread = (tid: number, amount: number) =>
+  apiSend<{ amount: number; tid: number }>('POST', `/api/threads/${tid}/tip`, { amount });

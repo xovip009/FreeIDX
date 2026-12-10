@@ -239,6 +239,7 @@
     "ai_provider_moka": "Moka ModelScope",
     "ai_provider_tianshu": "SenseNova",
     "md_source_mode": "ซอร์ส Markdown",
-    "md_editor_mode": "ตัวแก้ไข Rich Text"
+    "md_editor_mode": "ตัวแก้ไข Rich Text",
+    "md_loading": "กำลังโหลดตัวแก้ไข…"
   }
 }

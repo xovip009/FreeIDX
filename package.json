@@ -24,6 +24,8 @@
     "images:optimize": "python scripts/optimize-images.py",
     "backup:d1": "node scripts/backup-d1.mjs",
     "restore:d1": "node scripts/restore-d1.mjs",
+    "version:check": "node scripts/check-version.mjs",
+    "seed:check": "node scripts/check-seed.mjs",
     "package:release": "node scripts/package-release.mjs"
   },
   "devDependencies": {

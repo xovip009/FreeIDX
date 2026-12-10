@@ -13,8 +13,9 @@ import { AppError, ok } from '../../middleware/envelope';
 import { loadViewer } from '../../core/loaders';
 import type { D1b } from '../../core/db';
 import type { Cache } from '../../core/cache';
-import { claimPendingOrder, getOrder, markPaid, fulfillOrder, releaseOrderClaim } from '../../core/order';
+import { claimPendingOrder, closeOrder, createOrder, findPlan, getOrder, markPaid, fulfillOrder, releaseOrderClaim } from '../../core/order';
 import { dispatchWebhook, linkProviderRef } from '../../core/payment/orchestrator';
+import { normalizeCardCode } from '../../extensions/card';
 import { acceptCurrency, asRedeemable, getProvider, listReadyProviders, providerLifecycle, resolveProviderConfig, runCheckout, type RedeemResult } from '../../core/payment/registry';
 import type { ReadEnv } from '../shared';
 
@@ -181,11 +182,75 @@ async function redeem(c: Ctx): Promise<Response> {
   return ok(c, t('pay.redeemDone'), { data: { order_no: orderNo, status: fulfilled.status } });
 }
 
+/**
+ * POST /api/card/redeem —— 卡密直达兑换（用户拿到卡密无需先下单）。
+ * 服务端据卡密反查所属套餐 → 建 pending 单 → 原子认领卡密 → 支付+履约，一步闭环。
+ * 与「先下单再在收银台兑换」并存：本入口面向拿到卡密散码的用户，兼容既有收银台链路。
+ */
+async function redeemDirect(c: Ctx): Promise<Response> {
+  const t = c.get('t');
+  const core = { db: c.get('db') as D1b, cache: c.get('cache') as Cache };
+  const v = await loadViewer(core.cache, core.db, c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  let body: Record<string, unknown>;
+  try {
+    body = await c.req.json<Record<string, unknown>>();
+  } catch {
+    throw new AppError(Code.VALIDATION_ERROR, t('common.invalidJson'));
+  }
+  const code = normalizeCardCode(String(body.code ?? ''));
+  if (!code) throw new AppError(Code.VALIDATION_ERROR, t('card.codeRequired'));
+
+  const ts = now();
+  // 卡密状态与归属只按 code 查；无效/已用/过期统一报 codeInvalid，不泄露批次/用户等内部信息。
+  const card = await core.db
+    .prepare<{ plan_id: number }>('SELECT plan_id FROM bbs_card WHERE code = ?')
+    .bind(code)
+    .first<{ plan_id: number }>();
+  if (!card) throw new AppError(Code.VALIDATION_ERROR, t('card.codeInvalid'));
+  const plan = await findPlan(core.db, Number(card.plan_id));
+  if (!plan || Number(plan.enabled) !== 1) throw new AppError(Code.VALIDATION_ERROR, t('card.codeInvalid'));
+
+  if ((await providerLifecycle(core.cache, core.db, 'card')) !== 'ready') {
+    throw new AppError(Code.VALIDATION_ERROR, t('pay.providerUnavailable'));
+  }
+  const provider = asRedeemable(getProvider('card'));
+  if (!provider) throw new AppError(Code.VALIDATION_ERROR, t('pay.redeemUnsupported'));
+
+  const order = await createOrder(core, { uid: v.uid, plan, provider: 'card', ts });
+  // 与收银台兑换同口径的订单级占位：卡已核销而 markPaid 失败时 provider_ref 保留 claim: 标记，
+  // 对账 reconcileCardOrders 据此反查卡表补发；没有占位则悬挂单既无 provider 可查也无补发依据。
+  const claim = await claimPendingOrder(core.db, order.orderNo);
+  if (!claim) {
+    // 新建单不可能被他人认领；万一发生（DB 异常/重复建单）立即关单，绝不继续消费卡密。
+    await closeOrder(core.db, order.orderNo, t);
+    throw new AppError(Code.SYSTEM_ERROR, t('order.statusUpdateFailed'));
+  }
+  const config = await resolveProviderConfig(core.cache, core.db, c.env, 'card');
+  let result: RedeemResult;
+  try {
+    result = await provider.redeem(order, code, { db: core.db, cache: core.cache, env: c.env, config, ts });
+  } catch (e) {
+    await closeOrder(core.db, order.orderNo, t);
+    throw e;
+  }
+  if (!result.ok) {
+    await closeOrder(core.db, order.orderNo, t);
+    throw new AppError(Code.VALIDATION_ERROR, result.reason ? t(result.reason as ApiKey) : t('pay.redeemFailed'));
+  }
+  await markPaid(core.db, order.orderNo, result.providerRef ?? `card:${code}`, ts, t);
+  const fulfilled = await fulfillOrder(core, order.orderNo, ts, t);
+  return ok(c, t('pay.redeemDone'), {
+    data: { order_no: order.orderNo, status: fulfilled.status, plan_id: Number(plan.id), plan_name: String(plan.name) },
+  });
+}
+
 export function paymentRoutes(): Hono<ReadEnv> {
   const app = new Hono<ReadEnv>();
   app.get('/api/payment-providers', providers);
   app.post('/api/payments/webhook/:pluginId', webhook);
   app.post('/api/orders/:no/checkout', checkout);
   app.post('/api/orders/:no/redeem', redeem);
+  app.post('/api/card/redeem', redeemDirect);
   return app;
 }

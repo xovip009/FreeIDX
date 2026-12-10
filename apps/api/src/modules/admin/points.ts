@@ -7,7 +7,7 @@
  *   GET  /api/admin/points/rules                积分规则/兑换比例（读取侧）
  *   PUT  /api/admin/points/rules                保存规则矩阵 3×6 + limit/min/兑换比例
  *   GET  /api/admin/points/balance ?username    查询用户三币余额
- *   PUT  /api/admin/points/balance              三门绝对值改（credits 补差额流水）
+ *   PUT  /api/admin/points/balance              只改用户编辑过的币种（相对增量 + CAS 期望值）
  *   GET  /api/admin/points/paylog               消费（购买主题）记录 paylist type=1
  *   GET  /api/admin/points/groups               用户组 allowsell 列表
  *   PUT  /api/admin/points/groups               设置可发收费帖组（先全清后逐组置 1）
@@ -26,7 +26,6 @@ import { AppError, ok } from '../../middleware/envelope';
 import type { Stmt } from '../../core/db';
 import {
   applyPointChange,
-  creditDeltaStmts,
   CREDIT_RULE_DEFAULTS,
   CREDIT_RULE_KEYS,
   loadCreditsRules,
@@ -232,28 +231,71 @@ export function adminPointRoutes(): Hono<ReadEnv> {
       .bind(username)
       .first<{ uid: number; credits: number; golds: number; rmbs: number }>();
     if (!u) throw new AppError(Code.NOT_FOUND, t('common.userNotFound'));
-    const exp = Math.trunc(Number(b.exp ?? u.credits));
-    const golds = Math.trunc(Number(b.golds ?? u.golds));
-    const rmbs = Math.trunc(Number(b.rmbs ?? u.rmbs));
-    if (![exp, golds, rmbs].every((n) => Number.isFinite(n) && Math.abs(n) <= 2_147_483_647)) {
+    /* A3：前端回传打开表单时的快照 baseCredits/baseGolds/baseRmbs。
+     * 只写用户真正编辑过（新值 ≠ base）的列，且用相对增量 + CAS 期望值，
+     * 避免并发管理员改了其它列时被旧快照绝对覆盖回去。changes=0 即冲突，要求刷新重试。 */
+    const has = (k: string): boolean => Object.prototype.hasOwnProperty.call(b, k);
+    const intOf = (k: string, fallback: number): number => Math.trunc(Number(b[k] ?? fallback));
+    const baseExp = intOf('baseCredits', Number(u.credits));
+    const baseGolds = intOf('baseGolds', Number(u.golds));
+    const baseRmbs = intOf('baseRmbs', Number(u.rmbs));
+    const exp = intOf('exp', baseExp);
+    const golds = intOf('golds', baseGolds);
+    const rmbs = intOf('rmbs', baseRmbs);
+    if (![exp, golds, rmbs, baseExp, baseGolds, baseRmbs].every((n) => Number.isFinite(n) && Math.abs(n) <= 2_147_483_647)) {
       throw new AppError(Code.VALIDATION_ERROR, t('admin.valueInvalid'));
     }
     const ts = now();
-    // 绝对覆盖口径：credits 以差额补 point_log（reason=admin），
-    // golds/rmbs 仍按绝对覆盖（无账本表）
-    const stmts: Stmt[] = [
-      stmt(db.prepare('UPDATE bbs_user SET golds = ?, rmbs = ? WHERE uid = ?').bind(golds, rmbs, Number(u.uid))),
-      ...creditDeltaStmts(core(c), {
-        uid: Number(u.uid),
-        creditType: 1,
-        change: exp - Number(u.credits),
-        reason: 'admin',
-        bizKey: `admin-set:${u.uid}:${ts}:${nonceOf()}`,
-        ts,
-      }),
-    ];
-    if (stmts.length) await db.batch(stmts);
-    await cache.del(`user:${u.uid}`);
+    const uid = Number(u.uid);
+    /* 所有编辑过的列合成一条 SET，三列快照全作 CAS 条件：
+     * 只要任一列被并发改过，整条 UPDATE changes=0，一个字段都不会写。 */
+    const sets: string[] = [];
+    const setParams: number[] = [];
+    const dGolds = golds - baseGolds;
+    if (has('golds') && dGolds !== 0) {
+      sets.push('golds = MAX(0, golds + ?)');
+      setParams.push(dGolds);
+    }
+    const dRmbs = rmbs - baseRmbs;
+    if (has('rmbs') && dRmbs !== 0) {
+      sets.push('rmbs = MAX(0, rmbs + ?)');
+      setParams.push(dRmbs);
+    }
+    const dExp = exp - baseExp;
+    if (has('exp') && dExp !== 0) {
+      sets.push(dExp < 0 ? 'credits = MAX(0, credits + ?)' : 'credits = credits + ?');
+      setParams.push(dExp);
+    }
+    if (sets.length) {
+      const stmts: Stmt[] = [
+        stmt(
+          db
+            .prepare(
+              `UPDATE bbs_user SET ${sets.join(', ')} WHERE uid = ? AND golds = ? AND rmbs = ? AND credits = ?`,
+            )
+            .bind(...setParams, uid, baseGolds, baseRmbs, baseExp),
+        ),
+      ];
+      if (dExp !== 0 && has('exp')) {
+        // 流水 balance 取 UPDATE 后的 credits；INSERT 用新期望值守卫，CAS 失败时不会插入流水。
+        const newCredits = Math.max(0, baseExp + dExp);
+        stmts.push(
+          stmt(
+            db
+              .prepare(
+                `INSERT INTO bbs_point_log (uid, change, balance, reason, biz_key, create_date)
+                 SELECT uid, ?, credits, ?, ?, ? FROM bbs_user WHERE uid = ? AND credits = ?`,
+              )
+              .bind(dExp, 'admin', `admin-set:${uid}:${ts}:${nonceOf()}`, ts, uid, newCredits),
+          ),
+        );
+      }
+      const results = await db.batch(stmts);
+      if (Number(results[0]?.meta?.changes ?? 0) === 0) {
+        throw new AppError(Code.VALIDATION_ERROR, t('admin.balanceConflict'));
+      }
+    }
+    await cache.del(`user:${uid}`);
     return ok(c, t('admin.execDone'), { data: { exp, golds, rmbs } });
   });
 

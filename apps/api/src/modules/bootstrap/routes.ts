@@ -174,6 +174,8 @@ interface BootstrapMe {
   uid: number;
   gid: number;
   username: string;
+  /** 可改显示名（0037）：空串回落 username */
+  nickname: string;
   avatar: number;
   avatar_auto?: string;
   bgimg: string;
@@ -193,6 +195,10 @@ interface BootstrapMe {
   banReason: string;
   seeCheck: boolean;
   v: string;
+  /** B3：是否有有效后台角色（staff_role），供后台 UI 放行非 gid=1 的授权版主/运营 */
+  hasAdminRole: boolean;
+  /** C2：staff_role 授权的版块 fid 列表（0=全站），供前台版务批量条权威判定，避免前端靠 gid 猜 */
+  modFids: number[];
 }
 
 /**
@@ -212,15 +218,17 @@ async function loadMe(db: D1b, uid: number, grouplist: Record<number, GroupForAc
       .bind(uid)
       .first<Record<string, number | string>>(),
     db
-      .prepare<{ followers: number; following: number; favorites: number; unread: number }>(
+      .prepare<{ followers: number; following: number; favorites: number; unread: number; staffRoles: number; staffFids: string }>(
         `SELECT
            (SELECT COUNT(*) FROM bbs_follow WHERE followee_uid = ?) AS followers,
            (SELECT COUNT(*) FROM bbs_follow WHERE follower_uid = ?) AS following,
            (SELECT COUNT(*) FROM bbs_favorite WHERE uid = ?) AS favorites,
-           (SELECT COUNT(*) FROM bbs_notice WHERE recvuid = ? AND isread = 0) AS unread`,
+           (SELECT COUNT(*) FROM bbs_notice WHERE recvuid = ? AND isread = 0) AS unread,
+           (SELECT COUNT(*) FROM bbs_staff_role WHERE uid = ? AND status = 1) AS staffRoles,
+           (SELECT COALESCE(GROUP_CONCAT(fid), '') FROM bbs_staff_role WHERE uid = ? AND status = 1) AS staffFids`,
       )
-      .bind(uid, uid, uid, uid)
-      .first<{ followers: number; following: number; favorites: number; unread: number }>(),
+      .bind(uid, uid, uid, uid, uid, uid)
+      .first<{ followers: number; following: number; favorites: number; unread: number; staffRoles: number; staffFids: string }>(),
   ]);
   if (!u) return null;
   const avatarAuto = avatarAutoOf(Number(u.avatar), u.avatar_auto);
@@ -228,6 +236,7 @@ async function loadMe(db: D1b, uid: number, grouplist: Record<number, GroupForAc
     uid: Number(u.uid),
     gid: Number(u.gid),
     username: String(u.username),
+    nickname: String(u.nickname ?? ''),
     avatar: Number(u.avatar),
     /** 预设头像路径（avatar=0 且 avatar_auto 非 '0' 时生效） */
     ...(avatarAuto ? { avatar_auto: avatarAuto } : {}),
@@ -258,5 +267,10 @@ async function loadMe(db: D1b, uid: number, grouplist: Record<number, GroupForAc
     seeCheck: hasSeeCheck(grouplist[Number(u.gid)]),
     /** 认证头衔（'0'=未认证；个人中心头像旁 V 标） */
     v: String(u.v ?? '0'),
+    hasAdminRole: Number(counts?.staffRoles ?? 0) > 0,
+    modFids: String(counts?.staffFids ?? '')
+      .split(',')
+      .map((x) => Number(x.trim()))
+      .filter((n) => Number.isFinite(n) && n >= 0),
   };
 }

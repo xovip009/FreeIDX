@@ -96,17 +96,16 @@ npx wrangler login
 # 或：export CLOUDFLARE_API_TOKEN=<你的API Token>（配合 wrangler.toml 里配 account）
 ```
 
-### 步骤 2 · 创建三类资源（幂等，已存在会跳过/报错吞掉）
+### 步骤 2 · 确认三类资源存在
+`apps/api/wrangler.toml` 中的 D1/KV **已是本项目真实 ID，不是占位符**；仓库所配账号下应已有对应资源。换账号自建时才执行：
 ```bash
-# D1：已存在则 wrangler 会提示，不影响
 npx wrangler d1 create freeidx
-# KV
 npx wrangler kv namespace create freeidx-cache
-# R2
 npx wrangler r2 bucket create freeidx-files
 ```
+CI 侧资源缺失默认失败；首次上线需 `workflow_dispatch` 勾 `allow_create_resources=true` 才允许自动创建。
 
-### 步骤 3 · 把真实 ID 回填进 `wrangler.toml`
+### 步骤 3 · 核对 `wrangler.toml` 的 ID 与目标账号一致
 ```bash
 # 查 D1 UUID
 npx wrangler d1 list --json
@@ -115,7 +114,7 @@ npx wrangler kv namespace list
 # 查 R2（可选）
 npx wrangler r2 bucket list
 ```
-把查到的 **D1 uuid** 填进 `wrangler.toml` 的 `[[d1_databases]] database_id`，**KV id** 填进 `[[kv_namespaces]] id`（仓库里默认是 `00000000-...` 占位值，必须换成真实 ID）。R2 桶名已写死 `freeidx-files`，无需填 ID。
+把查到的 **D1 uuid** 与 `[[d1_databases]] database_id`、**KV id** 与 `[[kv_namespaces]] id` 核对；若换账号部署，用查到的真实 ID 替换（不要留全零占位值）。R2 桶名固定为 `freeidx-files`，无需填 ID。
 
 ### 步骤 4 · 配置密钥
 ```bash

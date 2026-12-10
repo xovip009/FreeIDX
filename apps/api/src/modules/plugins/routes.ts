@@ -98,9 +98,9 @@ export function pluginsRoutes(): Hono<ReadEnv> {
     ]);
     const ctx = makeAccessCtx(viewer, forumlist, grouplist);
     const thread = await db
-      .prepare<{ tid: number; fid: number; uid: number; tags: string }>('SELECT tid,fid,uid,tags FROM bbs_thread WHERE tid = ?')
+      .prepare<{ tid: number; fid: number; uid: number; subject: string; tags: string }>('SELECT tid,fid,uid,subject,tags FROM bbs_thread WHERE tid = ?')
       .bind(tid)
-      .first<{ tid: number; fid: number; uid: number; tags: string }>();
+      .first<{ tid: number; fid: number; uid: number; subject: string; tags: string }>();
     // 主题不存在或当前访问者无权阅读其版块：与详情页同一口径，直接空列表（不泄露其它版块内容）
     if (!thread || !forumAccessUser(ctx, Number(thread.fid), 'allowread')) return ok(c, 'ok', { data: empty });
     const readableFids = Object.keys(forumlist)
@@ -115,6 +115,7 @@ export function pluginsRoutes(): Hono<ReadEnv> {
       tid,
       fid: Number(thread.fid),
       uid: Number(thread.uid),
+      subject: String(thread.subject ?? ''),
       tags,
       readableFids,
       viewerUid: viewer.uid,

@@ -285,8 +285,9 @@ html[lang^='zh'] {
   --color-card-foreground: #e0e0e0;
   --color-popover: #323335;
   --color-popover-foreground: #e0e0e0;
-  --color-muted: #909399;
-  --color-muted-foreground: #909399;
+  --color-muted: #b0b3b8;
+  --color-muted-foreground: #b0b3b8;
+  --color-lt-grey: #b0b3b8; /* 排行/收藏行次要文字：原固定 #909399 在深底上对比不足 */
   --color-accent: #2d2e31;
   --color-accent-foreground: #e0e0e0;
   --color-border: #28262d;
@@ -444,6 +445,23 @@ html[lang^='zh'] {
   background: var(--color-card);
   box-shadow: 0 0 0 0 rgba(0, 0, 0, 0.08);
   color: var(--color-card-foreground);
+}
+/* 夜间模式兜底：即使 .theme-zh 因注入位/嵌套层级未命中 .dark .theme-zh，
+   卡片也不能停留在白底配浅灰字（首页右栏「热门帖子/热门收藏」曾因此不可读）。 */
+.dark .zh-card {
+  background: #323335;
+  color: #e0e0e0;
+}
+.dark .zh-card .text-foreground,
+.dark .zh-card a {
+  color: #e0e0e0;
+}
+.dark .zh-card .text-lt-grey,
+.dark .zh-card .text-muted-foreground {
+  color: #b0b3b8;
+}
+.dark .zh-card a:hover {
+  color: #79bbff;
 }
 
 /* 卡头：透明底 + 1px #dee2e6 下边线 + #454d55 字 */
@@ -672,6 +690,34 @@ html {
   max-width: 100%;
   height: auto;
   border-radius: 4px;
+  /* C2：图片加载前给淡占位底，避免纯白空洞；服务端下发尺寸前不强制 aspect-ratio（会失真） */
+  background: linear-gradient(110deg, var(--lt-soft, #f5f7fa) 8%, #fff 18%, var(--lt-soft, #f5f7fa) 33%);
+  background-size: 200% 100%;
+}
+/* 存量图片显示层水印（v2.9.19）：与上传时 canvas 水印同款，右下角半透明底白字 */
+.post-body .wm-img {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: bottom;
+}
+.post-body .wm-img::after {
+  content: attr(data-wm);
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  max-width: calc(100% - 8px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.42);
+  color: rgba(255, 255, 255, 0.94);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  pointer-events: none;
 }
 .post-body pre {
   background: #0f172a;
@@ -691,6 +737,43 @@ html {
   background: transparent;
   padding: 0;
 }
+/* A2 代码块增强：复制按钮 + 语法高亮 token（DOM 层渐进增强，不改写时定稿 HTML） */
+.code-block-wrap {
+  position: relative;
+}
+.code-block-wrap pre {
+  padding-top: 2rem;
+}
+.code-copy-btn {
+  position: absolute;
+  top: 0.35rem;
+  right: 0.4rem;
+  z-index: 1;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--color-zh-line, #dcdfe6);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.9);
+  color: #475569;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  cursor: pointer;
+  opacity: 0.7;
+  transition: opacity 0.15s;
+}
+.code-block-wrap:hover .code-copy-btn,
+.code-copy-btn:focus-visible {
+  opacity: 1;
+}
+.dark .code-copy-btn {
+  background: rgba(30, 41, 59, 0.9);
+  color: #cbd5e1;
+}
+.code-tk-keyword { color: #c678dd; }
+.code-tk-string { color: #98c379; }
+.code-tk-comment { color: #7f848e; font-style: italic; }
+.code-tk-number { color: #d19a66; }
+.code-tk-builtin { color: #61afef; }
+.code-tk-func { color: #e5c07b; }
 .post-body blockquote {
   background: var(--color-zh-quote);
   border-left: 5px solid #0084ff;
@@ -863,3 +946,52 @@ li[id^='pid-']:target {
   color: #0084ff;
   font-weight: 600;
 }
+
+/* 编辑器菜单栏置顶（v2.6.9）：页面滚动时工具栏吸顶，不移出编辑窗口。
+   Composer 自带工具栏用 Tailwind sticky（top-0 z-30 bg-card）；这里只补 MDEditor 工具栏——
+   它以 Composer 工具栏高度为偏移（--composer-toolbar-h），两层吸顶不重叠。 */
+.composer-md .w-md-editor-toolbar {
+  position: sticky;
+  top: var(--composer-toolbar-h, 0px);
+  z-index: 25;
+  background: var(--color-card);
+}
+.composer-md .w-md-editor-toolbar ul {
+  background: var(--color-card);
+}
+
+/* ============ D1 无障碍：跳到主内容 ============
+   键盘用户 Tab 首项聚焦后从屏幕顶部滑入；未聚焦时移出视口（不用 display:none，保证可聚焦）。 */
+.fi-skip-link {
+  position: fixed;
+  left: 12px;
+  top: -60px;
+  z-index: 2000;
+  padding: 8px 16px;
+  border-radius: 0 0 6px 6px;
+  background: var(--color-brand);
+  color: #fff;
+  font-size: 14px;
+  text-decoration: none;
+  transition: top 0.15s ease;
+}
+.fi-skip-link:focus {
+  top: 0;
+  outline: 2px solid var(--color-card-foreground);
+  outline-offset: 2px;
+}
+
+/* ============ D2 无障碍：减少动态效果 ============
+   尊重系统 prefers-reduced-motion：把过渡/动画压到近乎瞬时，取消无限循环；
+   不设 animation:none（避免依赖 animationend 的组件停在中间态），用极短时长代替。 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+

@@ -1,13 +1,13 @@
 {
-  "Rules": [
+  "rules": [
     {
-      "ID": "expire-tmp-uploads",
-      "Status": "Enabled",
-      "Filter": {
-        "Prefix": "tmp/"
+      "id": "expire-tmp-uploads",
+      "status": "Enabled",
+      "filter": {
+        "prefix": "tmp/"
       },
-      "Expiration": {
-        "Days": 1
+      "expiration": {
+        "days": 1
       }
     }
   ]

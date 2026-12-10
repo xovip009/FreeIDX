@@ -3,6 +3,13 @@
  * 全部无 D1/KV/fetch 依赖，可直接在 vitest 中构造断言。
  */
 import { dayNo } from '../../core/points';
+import type { D1b } from '../../core/db';
+import { atomicAdd, atomicIncr } from '../../core/rate-limit';
+
+/** A4：AI 日配额/日成本预留的计数桶（须与 RATE_SCOPE_WINDOWS 注册一致） */
+export const AI_QUOTA_SCOPE = 'ai_quota';
+export const AI_COST_SCOPE = 'ai_cost';
+export const AI_DAY_WINDOW = 86400;
 
 /* ---------------- per-uid 每分钟限流（KV 跨实例，#16 同口径） ----------------
  * 原实现为 per-isolate 内存 Map，多实例/冷启动下每个 isolate 各自 20 次可绕过。
@@ -94,16 +101,30 @@ async function kvQuotaCount(kv: KVNamespace, uid: number, day: number): Promise<
   }
 }
 
-/** KV 日配额闸门：quota<=0 不限；超过配额即拒绝 */
-export async function kvQuotaAllow(kv: KVNamespace, uid: number, quota: number): Promise<boolean> {
+/**
+ * 日配额闸门（A4）：
+ * - 传入 db 时改用 D1 原子 UPSERT（ai_quota 按 uid+UTC 日分桶），返回权威 cnt 判定放行；
+ *   两个 isolate 同时读到 used=0 也会在数据库侧串行自增，第二个拿到 cnt=2 被拒。
+ * - 未传 db 时保留原 KV 读判（兼容外部调用方/旧测试）；新调用方一律传 db。
+ * fail-open：D1/KV 异常视为放行，绝不因基础设施抖动误伤用户。
+ */
+export async function kvQuotaAllow(kv: KVNamespace, uid: number, quota: number, db?: D1b): Promise<boolean> {
   if (quota <= 0) return true;
+  if (db) {
+    const cnt = await atomicIncr(db, AI_QUOTA_SCOPE, `u:${uid}`, AI_DAY_WINDOW);
+    return cnt === 0 || cnt <= quota; // cnt=0 为 fail-open
+  }
   const day = dayNo(Math.floor(Date.now() / 1000));
   const used = await kvQuotaCount(kv, uid, day);
   return used < quota;
 }
 
-/** KV 日配额递增（写回，TTL 至次日） */
-export async function kvQuotaIncrement(kv: KVNamespace, uid: number): Promise<void> {
+/**
+ * 日配额递增。D1 路径在 kvQuotaAllow 的 UPSERT 处已原子占位，这里是 no-op（保留签名兼容）；
+ * KV 路径仍按原逻辑写回，避免外部调用方行为变化。
+ */
+export async function kvQuotaIncrement(kv: KVNamespace, uid: number, db?: D1b): Promise<void> {
+  if (db) return;
   const day = dayNo(Math.floor(Date.now() / 1000));
   const key = kvQuotaKey(uid, day);
   try {
@@ -113,6 +134,18 @@ export async function kvQuotaIncrement(kv: KVNamespace, uid: number): Promise<vo
   } catch (e) {
     console.warn('[ai] KV quota put failed:', e instanceof Error ? e.message : e);
   }
+}
+
+/** A4 成本预留：按 uid+UTC 日原子累加，返回累加后的权威成本；0 = 计数不可用（fail-open） */
+export async function aiCostReserve(db: D1b, uid: number, amount: number): Promise<number> {
+  if (amount <= 0) return 0;
+  return atomicAdd(db, AI_COST_SCOPE, `u:${uid}`, AI_DAY_WINDOW, amount);
+}
+
+/** A4 释放/校正成本预留：扣减并夹到 0，失败静默（加固层不阻断主流程） */
+export async function aiCostRelease(db: D1b, uid: number, amount: number): Promise<void> {
+  if (amount <= 0) return;
+  await atomicAdd(db, AI_COST_SCOPE, `u:${uid}`, AI_DAY_WINDOW, -amount, true);
 }
 
 export function buildSystemPrompt(action: string, targetLang: string): string {

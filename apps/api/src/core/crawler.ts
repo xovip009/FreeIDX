@@ -118,7 +118,12 @@ export function matchPolicyCrawler(ua: string): PolicyCrawler | null {
 }
 
 /** 核心预渲染接管的页面路由（§10.2 只读页） */
-export function pageRoute(path: string): { kind: 'index' | 'forum' | 'thread' | 'user'; id?: number; page?: number } | null {
+export function pageRoute(path: string): {
+  kind: 'index' | 'forum' | 'thread' | 'user' | 'tag' | 'collection';
+  id?: number;
+  page?: number;
+  slug?: string;
+} | null {
   let m = /^\/page\/(\d+)\/?$/.exec(path);
   if (m) return { kind: 'index', page: Number(m[1]) };
   if (path === '/' || path === '') return { kind: 'index' };
@@ -128,6 +133,16 @@ export function pageRoute(path: string): { kind: 'index' | 'forum' | 'thread' | 
   if (m) return { kind: 'thread', id: Number(m[1]), page: m[2] ? Number(m[2]) : 1 };
   m = /^\/user\/(\d+)\/?$/.exec(path);
   if (m) return { kind: 'user', id: Number(m[1]) };
+  /* A 标签/合集聚合页：slug 限长 80（与前端路由与 /api/collections/:slug 一致），
+   * 只接受 URL 安全字符，杜绝把畸形串带进后续 SQL/HTML。 */
+  m = /^\/tags\/([A-Za-z0-9\u4e00-\u9fa5_\-.%]{1,80})\/?$/.exec(path);
+  if (m) {
+    let tag = m[1]!;
+    try { tag = decodeURIComponent(tag); } catch { /* 畸形百分号：按原串处理 */ }
+    return { kind: 'tag', slug: tag };
+  }
+  m = /^\/collections\/([a-z0-9][a-z0-9-]{0,60})\/?$/.exec(path);
+  if (m) return { kind: 'collection', slug: m[1] };
   return null;
 }
 

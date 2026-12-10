@@ -1,6 +1,6 @@
 /**
  * 排行榜：
- *  - RankThreadCard：首页右栏「总排行 / 周排行」（主题按浏览量倒序）；
+ *  - RankThreadCard：首页右栏「总排行 / 日排行 / 周排行 / 月排行」（主题按浏览量倒序）；
  *  - RankUserCard：首页右栏「新会员 / 活跃榜」（16 人 4 列头像网格）；
  *  - RankForumHotCard：版块页右栏「版块热门」（本版块浏览量 top10）。
  * 样式：名次 = badge-pill（前 3 名 jb-red/jb-yellow/jb-blue 渐变，其余 #909399）+ 行高 31px 虚线分隔（.zh-rank-row）。
@@ -14,6 +14,7 @@ import { Icon } from './icons';
 import { Skeleton } from './Skeleton';
 import { Card, CardTabs, CardTitle, SidePanel, cx } from './ui';
 import { useT } from '../lib/i18n';
+import { apiErrorMessage } from '../lib/errors';
 import { useLight } from '../store/theme';
 
 /** 名次徽章（badge-pill：1 jb-red / 2 jb-yellow / 3 jb-blue / 其余 secondary） */
@@ -66,9 +67,9 @@ function RankRowsSkeleton({ rows }: { rows: number }) {
   );
 }
 
-/** 首页右栏卡一：总排行（全站浏览量倒序，缓存 1 天）/ 周排行（最近一周创建，缓存 1h） */
+/** 首页右栏卡一：总排行（全站浏览量倒序，缓存 1 天）/ 日·周·月排行（最近 N 天创建，缓存 1h） */
 export function RankThreadCard() {
-  const [range, setRange] = useState<'all' | 'week'>('all');
+  const [range, setRange] = useState<'all' | 'day' | 'week' | 'month'>('all');
   /* staleTime 5min：服务端本身就缓存 1h/1d，站内来回切页时不必重复请求 */
   const q = useQuery({ queryKey: ['rank-threads', range], queryFn: () => getRankThreads(range, 10), staleTime: 300_000 });
   const t = useT();
@@ -78,13 +79,15 @@ export function RankThreadCard() {
         <CardTabs
           items={[
             { k: 'all', text: t('total_rank'), active: range === 'all', onClick: () => setRange('all') },
+            { k: 'day', text: t('day_rank'), active: range === 'day', onClick: () => setRange('day') },
             { k: 'week', text: t('week_rank'), active: range === 'week', onClick: () => setRange('week') },
+            { k: 'month', text: t('month_rank'), active: range === 'month', onClick: () => setRange('month') },
           ]}
         />
       }
       bodyClass="px-5 py-1"
     >
-      {q.isError && <p className="py-3 text-center text-xs text-destructive">{(q.error as Error).message}</p>}
+      {q.isError && <p className="py-3 text-center text-xs text-destructive">{apiErrorMessage(q.error, t('operation_failed'))}</p>}
       {q.isPending && <RankRowsSkeleton rows={10} />}
       {q.data && <RankThreadList list={q.data.list} />}
     </Card>
@@ -108,7 +111,8 @@ export function HotFavoritesCard() {
         {t('hot_favorites_count', { count: light.hotFavoriteCount })}
       </CardTitle>
       <ul className="mt-2">
-        {list.length === 0 && (
+        {q.isError && <li className="py-3 text-center text-xs text-destructive">{apiErrorMessage(q.error, t('operation_failed'))}</li>}
+        {!q.isError && list.length === 0 && (
           <li className="py-3 text-center text-xs text-lt-grey">{q.isPending ? t('loading') : t('no_hot_favorites')}</li>
         )}
         {list.map((it) => (
@@ -167,7 +171,7 @@ export function RankUserCard() {
       }
       bodyClass="p-2"
     >
-      {q.isError && <p className="py-2 text-center text-xs text-destructive">{(q.error as Error).message}</p>}
+      {q.isError && <p className="py-2 text-center text-xs text-destructive">{apiErrorMessage(q.error, t('operation_failed'))}</p>}
       {/* 16 个头像位骨架：与真实网格同构（4 列 × 39px 头像 + 名字），数据到达时不产生高度跳变 */}
       {q.isPending && (
         <div className="flex flex-wrap" aria-hidden="true">
@@ -206,7 +210,7 @@ export function RankForumHotCard({ fid }: { fid: number }) {
     <SidePanel pad="p-4">
       <CardTitle>{t('forum_hot')}</CardTitle>
       <div className="mt-2">
-        {q.isError && <p className="py-2 text-center text-xs text-destructive">{(q.error as Error).message}</p>}
+        {q.isError && <p className="py-2 text-center text-xs text-destructive">{apiErrorMessage(q.error, t('operation_failed'))}</p>}
         {q.isPending && <RankRowsSkeleton rows={10} />}
         {q.data && <RankThreadList list={q.data.list} />}
       </div>

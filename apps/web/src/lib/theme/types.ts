@@ -29,6 +29,8 @@ export type ThemePageName =
   | 'me'
   | 'compose'
   | 'search'
+  | 'collection'
+  | 'tags'
   | 'discovery'
   | 'rank'
   | 'mod'

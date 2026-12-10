@@ -161,6 +161,9 @@ export function runlevelDeny(level: number, actor: McpActor, isWrite: boolean): 
     case RunLevel.MEMBER_READ_ONLY:
       return isWrite ? 'Site is in read-only mode' : null;
     case RunLevel.MEMBER_READ_WRITE:
+      // 与 middleware/runlevel.ts:82-84 同口径：本档只拒游客。
+      // MCP 已通过 Bearer 认证 = 已登录会员，故读写全放行；不能与 ALL_READ_ONLY 合并。
+      return null;
     case RunLevel.ALL_READ_ONLY:
       return isWrite ? 'Site is in read-only mode' : null;
     default:

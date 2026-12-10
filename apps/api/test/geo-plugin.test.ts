@@ -42,6 +42,9 @@ function envFor(kv: Record<string, { v: string }>) {
     // 索引页预渲染（「Bytespider 默认仍给正文」用例）：真实 SQL 带 WHERE ok = 1，
     // 上面两条泛化规则都不含该子句故从不匹配，这里补一条精确的
     { test: /FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 50/, rows: [] },
+    // sitemap.xml（seo.ts sitemapXml）：LIMIT 1000 扫描，上面 LIMIT 50 规则不匹配，
+    // 需单独一条，否则 sitemap 请求落 unmatched SQL → 404
+    { test: /FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000/, rows: [] },
     { test: /bbs_cache/, first: null },
   ];
   const { db } = fakeD1Sql(rules);
@@ -152,15 +155,16 @@ describe('geo 开关的执行侧（§16.4：关掉的爬虫真拒绝，不再供
       expect(await res.text(), ua).toContain('<h1>');
     }
   });
-  it('关掉其中任一个：403（含不含 bot 字样的 UA，靠名单而非泛化兜底）', async () => {
-    for (const label of ['ChatGPT-User', 'Claude-User', 'Perplexity-User', 'OAI-SearchBot', 'Amzn-User', 'Amzn-SearchBot']) {
-      // 每轮配置不同，而 ext 配置按 isolate 级 L0 缓存 → 轮间必须清，否则读到上一轮的 deny
-      l0Clear();
+  // 每 bot 一个参数化用例：全局 beforeEach(l0Clear) 按用例清 L0（每用例独立配置，无跨用例串状态），
+  // 不再在循环内手动清缓存（原先单用例 for 多轮，beforeEach 不介入，轮间必须手动清否则读到上一轮 deny）。
+  it.each(['ChatGPT-User', 'Claude-User', 'Perplexity-User', 'OAI-SearchBot', 'Amzn-User', 'Amzn-SearchBot'])(
+    '关掉 %s：403（含不含 bot 字样的 UA，靠名单而非泛化兜底）',
+    async (label) => {
       const { env } = envFor(kvFor({ geo: { aiBots: { [label]: 'deny' } } }));
       const res = await app.request('/', { headers: { 'user-agent': `Mozilla/5.0 (compatible; ${label}/1.0)` } }, env as never);
       expect(res.status, label).toBe(403);
-    }
-  });
+    },
+  );
 });
 
 describe('开关说明与实际效力一致（防文案漂移）', () => {
@@ -225,7 +229,9 @@ describe('/llms.txt（registerRoute）', () => {
 
 describe('seo/geo 独立启停互不影响（§14 DoD）', () => {
   it('停用 geo：llms.txt 404、robots 无 AI 行，但 sitemap 仍在（seo 不受影响）', async () => {
-    const { env } = envFor(kvFor({ state: { geo: { installed: 1, enable: 0 } } }));
+    // extensions 非空时缺失插件视为未安装：显式给 seo installed=1 enable=1（与生产默认一致），
+    // 否则 seo 被当成未安装 → sitemap 404，断言「geo 停用不影响 seo」失真。
+    const { env } = envFor(kvFor({ state: { geo: { installed: 1, enable: 0 }, seo: { installed: 1, enable: 1 } } }));
     const robots = await (await app.request('/robots.txt', {}, env as never)).text();
     expect(robots).not.toContain('GPTBot');
     expect(robots).toContain('Sitemap:');
@@ -235,7 +241,9 @@ describe('seo/geo 独立启停互不影响（§14 DoD）', () => {
     expect(sm.status).toBe(200);
   });
   it('停用 seo：sitemap 404，但 llms.txt 200 + robots AI 行仍在（geo 不受影响）', async () => {
-    const { env } = envFor(kvFor({ state: { seo: { installed: 1, enable: 0 } } }));
+    // extensions 非空时缺失插件视为未安装：必须显式给 geo installed=1 enable=1（与生产默认一致），
+    // 否则 geo 被当成未安装 → llms.txt 404，断言「seo 停用不影响 geo」失真。
+    const { env } = envFor(kvFor({ state: { seo: { installed: 1, enable: 0 }, geo: { installed: 1, enable: 1 } } }));
     const sm = await app.request('/sitemap.xml', {}, env as never);
     expect(((await sm.json()) as { code: number }).code).toBe(Code.NOT_FOUND);
     const llms = await app.request('/llms.txt', {}, env as never);

@@ -194,3 +194,51 @@ describe('POST /api/orders/:no/checkout（卡密态渲染）', () => {
     expect(body.data.mode).toBe('pending');
   });
 });
+
+describe('POST /api/card/redeem（卡密直达兑换，无需先下单）', () => {
+  it('有效卡 → 建单 + 认领 + 开通，返回 fulfilled 与套餐信息', async () => {
+    const rules: SqlRule[] = [
+      { test: /SELECT plan_id FROM bbs_card WHERE code = \?/, first: { plan_id: 3 } },
+      { test: /FROM bbs_vip_plan WHERE id = \?/, first: PLAN },
+      { test: /INSERT INTO bbs_order/, rows: [], changes: 1 },
+      { test: /UPDATE bbs_card SET status = 1/, rows: [], changes: 1 },
+      scriptedOrder(['pending', 'paid', 'paid', 'fulfilled']),
+      { test: /UPDATE bbs_order/, rows: [], changes: 1 },
+      { test: /UPDATE bbs_user SET vip_expire_at/, rows: [] },
+    ];
+    const res = await app.request('/api/card/redeem', { method: 'POST', headers: authed(), body: JSON.stringify({ code: 'ab-cd' }) }, envFor(rules) as never);
+    const body = (await res.json()) as { code: number; data: { status: string; plan_name: string; plan_id: number } };
+    expect(body.code).toBe(0);
+    expect(body.data.status).toBe('fulfilled');
+    expect(body.data.plan_id).toBe(3);
+    expect(body.data.plan_name).toBe('年费');
+  });
+
+  it('未登录 → 拒绝（不查卡密）', async () => {
+    const res = await app.request('/api/card/redeem', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: 'AB' }) }, envFor([]) as never);
+    expect((await res.json() as { code: number }).code).not.toBe(0);
+  });
+
+  it('空码 → 校验失败', async () => {
+    const res = await app.request('/api/card/redeem', { method: 'POST', headers: authed(), body: JSON.stringify({ code: '  ' }) }, envFor([]) as never);
+    expect((await res.json() as { code: number }).code).not.toBe(0);
+  });
+
+  it('卡密不存在 → 拒绝且不建单', async () => {
+    const res = await app.request('/api/card/redeem', { method: 'POST', headers: authed(), body: JSON.stringify({ code: 'NOPE' }) }, envFor([{ test: /SELECT plan_id FROM bbs_card WHERE code = \?/, first: null }]) as never);
+    expect((await res.json() as { code: number }).code).not.toBe(0);
+  });
+
+  it('并发认领失败 → 关单 + 拒绝，不误开通', async () => {
+    const rules: SqlRule[] = [
+      { test: /SELECT plan_id FROM bbs_card WHERE code = \?/, first: { plan_id: 3 } },
+      { test: /FROM bbs_vip_plan WHERE id = \?/, first: PLAN },
+      { test: /INSERT INTO bbs_order/, rows: [], changes: 1 },
+      { test: /UPDATE bbs_card SET status = 1/, rows: [], changes: 0 },
+      scriptedOrder(['pending', 'pending', 'closed']),
+      { test: /UPDATE bbs_order/, rows: [], changes: 1 },
+    ];
+    const res = await app.request('/api/card/redeem', { method: 'POST', headers: authed(), body: JSON.stringify({ code: 'AB-CD' }) }, envFor(rules) as never);
+    expect((await res.json() as { code: number }).code).not.toBe(0);
+  });
+});

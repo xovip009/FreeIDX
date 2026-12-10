@@ -11,9 +11,12 @@ import { Code, PageSize } from '@freeidx/shared';
 import { AppError, ok } from '../../middleware/envelope';
 import { THREAD_LIST_COLS, USER_PUBLIC_COLS, T } from '../../core/db/columns';
 import { cursorCond } from '../../core/db/paginate';
-import { postListAccessFilter, threadListAccessFilter, type AccessCtx } from '../../core/access';
-import { loadForumlist, loadGrouplist, loadViewer, makeAccessCtx } from '../../core/loaders';
+import { forumAccessUser, postListAccessFilter, threadListAccessFilter, type AccessCtx } from '../../core/access';
+import { loadForumlist, loadGrouplist, loadViewer, makeAccessCtx, reqIp } from '../../core/loaders';
+import { ipToLong } from '../../core/auth/session';
+import { ACTION_LIMITS, actionRateAllow } from '../../core/rate-limit';
 import { core, intParam, avatarAutoOf, type ReadEnv } from '../shared';
+import { evaluateBadges } from '../../core/badges';
 
 /** 在线口径：bbs_session.last_date 距今 15 分钟内（与 /api/online 列表同源表） */
 const ONLINE_WINDOW = 900;
@@ -30,7 +33,21 @@ interface ReplyRow {
   create_date: number;
 }
 
-/** 回帖列表投影：mypost 倒排 JOIN post JOIN thread（单查询，游标按 mp.pid） */
+/** 可读版块 fid 集合（与 /api/threads 的 readableFids 同口径：allowread 双与由 forumAccessUser 完成） */
+function readableFids(ctx: AccessCtx): number[] {
+  return Object.keys(ctx.forumlist)
+    .map(Number)
+    .filter((fid) => forumAccessUser(ctx, fid, 'allowread'));
+}
+
+/**
+ * 回帖列表投影：mypost 倒排 JOIN post JOIN thread（单查询，游标按 mp.pid）。
+ *
+ * 可见性必须下推到 SQL：此前先 LIMIT 15 再在 JS 层剔除不可读版块，若最近 15 条都来自私版块，
+ * 过滤后列表为空、nextCursor 取不到值，翻页提前终止（后面的公开回帖永远出不来）。
+ * 与 /api/threads 的 queryThreadPage 一样把 fid IN 放进 WHERE，LIMIT 只统计可读行；
+ * 末尾仍保留 postListAccessFilter 作纵深防御（防 forumlist 与库数据漂移）。
+ */
 async function fetchReplies(
   db: ReturnType<typeof core>['db'],
   ctx: AccessCtx,
@@ -38,6 +55,9 @@ async function fetchReplies(
   beforePid: number | undefined,
   opts: { includeUnapproved?: boolean } = {},
 ): Promise<ReplyRow[]> {
+  const fids = readableFids(ctx);
+  if (!fids.length) return [];
+  const ph = fids.map(() => '?').join(',');
   const size = PageSize.USER_THREAD_LIST;
   const cur = cursorCond({ column: 'mp.pid', size, before: beforePid, desc: true });
   // 公开主页只展示已过审回帖；「我的回帖」允许本人看到自己的待审/被拒内容（仍排除回收站）
@@ -46,9 +66,9 @@ async function fetchReplies(
     .prepare<ReplyRow>(
       `SELECT p.pid,p.tid,p.uid,p.create_date,p.message_fmt,t.fid,t.top,t.subject
        FROM bbs_mypost mp JOIN bbs_post p ON p.pid = mp.pid JOIN bbs_thread t ON t.tid = mp.tid
-       WHERE mp.uid = ? ${okCond} ${cur.where} ${cur.order} LIMIT ?`,
+       WHERE mp.uid = ? AND t.fid IN (${ph}) ${okCond} ${cur.where} ${cur.order} LIMIT ?`,
     )
-    .bind(uid, ...cur.params, size)
+    .bind(uid, ...fids, ...cur.params, size)
     .all();
   const rows = r.results.map((x) => ({
     pid: Number(x.pid),
@@ -82,7 +102,7 @@ export function userRoutes(): Hono<ReadEnv> {
 
     // online + 社交计数并行取（A 组：A6 在线 / A3 关注）
     const ts = now();
-    const [sess, followers, following, followed] = await Promise.all([
+    const [sess, followers, following, followed, badgeStats] = await Promise.all([
       db.prepare<{ last_date: number }>('SELECT last_date FROM bbs_session WHERE uid = ? ORDER BY last_date DESC LIMIT 1').bind(uid).first<{ last_date: number }>(),
       db.prepare<{ c: number }>('SELECT COUNT(*) AS c FROM bbs_follow WHERE followee_uid = ?').bind(uid).first<{ c: number }>(),
       db.prepare<{ c: number }>('SELECT COUNT(*) AS c FROM bbs_follow WHERE follower_uid = ?').bind(uid).first<{ c: number }>(),
@@ -92,13 +112,30 @@ export function userRoutes(): Hono<ReadEnv> {
             .bind(viewer.uid, uid)
             .first<{ x: number }>()
         : Promise.resolve(null),
+      db
+        .prepare<{ logins: number; checkin_days: number }>(
+          'SELECT logins, (SELECT COUNT(*) FROM bbs_checkin WHERE uid = ?) AS checkin_days FROM bbs_user WHERE uid = ?',
+        )
+        .bind(uid, uid)
+        .first<{ logins: number; checkin_days: number }>(),
     ]);
+    /* A3 公开徽章：只下发 id + 解锁态，value/goal/percent 会反推登录次数与签到天数，公开端点不下发 */
+    const publicBadges = evaluateBadges({
+      threads: Number(u.threads),
+      posts: Number(u.posts),
+      credits: Number(u.credits),
+      logins: Number(badgeStats?.logins ?? 0),
+      checkinDays: Number(badgeStats?.checkin_days ?? 0),
+    }).map((b) => ({ id: b.id, unlocked: b.unlocked }));
     return ok(c, 'ok', {
       data: {
         uid: Number(u.uid),
         gid: Number(u.gid),
         groupName: String(group?.name ?? ''),
+        /** 用户名：注册时确定的全局唯一标识，普通用户不可改 */
         username: String(u.username),
+        /** 可改显示名（0037）：空串时前端回落 username */
+        nickname: String(u.nickname ?? ''),
         avatar: Number(u.avatar),
         /** 预设头像路径（avatar=0 且 avatar_auto 非 '0' 时生效） */
         ...(avatarAuto ? { avatar_auto: avatarAuto } : {}),
@@ -115,6 +152,8 @@ export function userRoutes(): Hono<ReadEnv> {
         v: String(u.v ?? '0'),
         /** 主页背景预设编号（'0'=默认 bg-0.png） */
         bgimg: String(u.bgimg ?? '0'),
+        /** 成长徽章（公开子集：仅 id + 解锁态，不含进度数值） */
+        badges: publicBadges,
       },
     });
   });
@@ -125,6 +164,10 @@ export function userRoutes(): Hono<ReadEnv> {
     const { db, cache } = core(c);
     const viewer = await loadViewer(cache, db, c);
     if (viewer.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+    // F1：关注切换分钟闸。挡脚本批量关注/取关造成的写放大与通知风暴。
+    if (!(await actionRateAllow(db, 'follow', viewer.uid, ipToLong(reqIp(c)), ACTION_LIMITS.follow))) {
+      throw new AppError(Code.RATE_LIMITED, t('write.tooFast'));
+    }
     const uid = intParam(c.req.param('uid'));
     if (uid === viewer.uid) throw new AppError(Code.VALIDATION_ERROR, t('user.cannotFollowSelf'));
     const u = await db.prepare<{ uid: number }>('SELECT uid FROM bbs_user WHERE uid = ?').bind(uid).first<{ uid: number }>();
@@ -156,7 +199,7 @@ export function userRoutes(): Hono<ReadEnv> {
     const { db, cache } = core(c);
     const uid = intParam(c.req.param('uid'));
     const beforeTid = intParam(c.req.query('before_tid')) || undefined;
-    const size = PageSize.THREAD_LIST;
+    const size = PageSize.USER_THREAD_LIST;
 
     const [forumlist, grouplist, viewer] = await Promise.all([
       loadForumlist(cache, db),

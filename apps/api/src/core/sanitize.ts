@@ -16,7 +16,7 @@
  *
  * 严禁在读路径调用（§8.3 写时定稿硬规则）；仅 post_message_fmt 写侧使用。
  */
-import { isVideoEmbedSrc } from '@freeidx/shared';
+import { isDirectVideoSrc, isVideoEmbedSrc } from '@freeidx/shared';
 
 // ── 属性值校验规则（PCRE → JS，i 保留；s 标志无 '.' 参与，省略） ──
 const P = {
@@ -40,7 +40,7 @@ const WHITE_TAG = new Set([
   'table', 'tr', 'td', 'th', 'tbody', 'thead', 'tfoot', 'caption',
   'ol', 'ul', 'li', 'dl', 'dt', 'dd', 'menu', 'multicol',
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'p', 'div', 'pre',
-  'br', 'img', 'area', 'embed', 'code', 'blockquote', 'iframe', 'section', 'fieldset', 'legend',
+  'br', 'img', 'area', 'embed', 'code', 'blockquote', 'iframe', 'video', 'section', 'fieldset', 'legend',
 ]);
 
 // ── HTML 结构常量（表格/段落闭合/列表/单标签集合） ──
@@ -85,6 +85,8 @@ const WHITE_VALUE = new Map<string, Rule>([
   ['cellpadding', ['range', 0, [0, 10]]],
   ['frameborder', ['range', 0, [0, 10]]],
   ['allowfullscreen', ['range', 0, [0, 10]]],
+  ['controls', ['list', 'controls', ['controls']]],
+  ['preload', ['list', 'metadata', ['auto', 'metadata', 'none']]],
   ['align', ['list', 'left', ['left', 'center', 'right']]],
   ['valign', ['list', 'middle', ['middle', 'top', 'bottom']]],
   ['name', ['pcre', '', [P.word]]],
@@ -409,6 +411,7 @@ class HtmlWhite {
           let ok = false;
           if (rule && rule[0] === 'pcre') for (const p of rule[2]) if (p.test(vs0)) { ok = true; break; }
           if ((tagname === 'embed' || tagname === 'iframe') && !isVideoEmbedSrc(vs0)) value = '';
+          else if (tagname === 'video' && !isDirectVideoSrc(vs0)) value = '';
           else if (!ok) value = rule ? rule[1] : '';
         } else {
           const rule = WHITE_VALUE.get(name);

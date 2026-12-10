@@ -15,7 +15,7 @@ function baseRules(): SqlRule[] {
     { test: /REPLACE INTO bbs_cache/, rows: [] },
     { test: /DELETE FROM bbs_cache/, rows: [] },
     /* PUT 改资料先读旧行做字段级 diff（仅更新变化字段） */
-    { test: /SELECT uid,gid,email,username,ok FROM bbs_user WHERE uid = \?/, first: { uid: 9, gid: 101, email: 'old@x.c', username: 'oldname', ok: 1 } },
+    { test: /SELECT uid,gid,email,username,nickname,ok FROM bbs_user WHERE uid = \?/, first: { uid: 9, gid: 101, email: 'old@x.c', username: 'oldname', nickname: 'oldname', ok: 1 } },
     { test: /SELECT gid,token_version FROM bbs_user/, first: { gid: 1, token_version: 0 } },
     /* 建号 gid 归属校验：目标用户组必须存在 */
     { test: /SELECT gid FROM bbs_group WHERE gid = \?/, first: { gid: 101 } },
@@ -29,7 +29,7 @@ function baseRules(): SqlRule[] {
     { test: /SELECT uid FROM bbs_user WHERE email = \?/, first: null },
     { test: /SELECT uid FROM bbs_user WHERE username = \?/, first: null },
     { test: /INSERT INTO bbs_user \(gid,email,username/, first: { uid: 9 } },
-    { test: /SELECT uid,gid,username,avatar,threads,posts,credits,create_date,login_date,ok,v,avatar_auto,bgimg, email, create_ip, ban_scope, ban_until, ban_reason FROM bbs_user/, rows: () => [{ uid: 9, email: 'x@y.z', create_ip: 16909060 }] },
+    { test: /SELECT uid,gid,username,nickname,avatar,threads,posts,credits,create_date,login_date,ok,v,avatar_auto,bgimg, email, create_ip, ban_scope, ban_until, ban_reason FROM bbs_user/, rows: () => [{ uid: 9, email: 'x@y.z', nickname: 'nick', create_ip: 16909060 }] },
     { test: /SELECT tid,fid FROM bbs_thread WHERE uid = \?/, rows: () => [{ tid: 101, fid: 1 }] },
     { test: /SELECT uid, COUNT\(\*\) AS c FROM bbs_post WHERE tid IN/, rows: () => [{ uid: 3, c: 2 }] },
     { test: /SELECT tid, COUNT\(\*\) AS c FROM bbs_post WHERE uid = \? AND isfirst = 0/, rows: () => [] },
@@ -75,7 +75,7 @@ describe('用户管理（T3-6）', () => {
     expect((body.data as { uid: number }).uid).toBe(9);
     const ins = calls.find((c) => /INSERT INTO bbs_user/.test(c.sql));
     expect(ins).toBeTruthy();
-    expect(String(ins?.params[3])).toContain('pbkdf2'); // 非明文，PBKDF2 编码串
+    expect(String(ins?.params[4])).toContain('pbkdf2'); // 非明文，PBKDF2 编码串（params 顺序：gid,email,username,nickname,password,…）
   });
 
   it('POST：邮箱重复 → FORM_EMAIL_EXISTS', async () => {
@@ -112,6 +112,24 @@ describe('用户管理（T3-6）', () => {
     expect(JSON.parse(String(enqueue?.params[1] ?? '[]'))).toEqual([{ uid: 5, cursor: 0 }]);
   });
 
+  it('PUT：管理员改昵称 → 只写 nickname，不动 username', async () => {
+    const { env, calls } = makeEnv();
+    const res = await app.request('/api/admin/users/5', { method: 'PUT', headers: wh(await token()), body: JSON.stringify({ nickname: '小红' }) }, env);
+    expect((await jsonOf(res)).code).toBe(Code.OK);
+    const upd = calls.find((c) => /UPDATE bbs_user SET/.test(c.sql));
+    expect(upd?.sql).toBe('UPDATE bbs_user SET nickname = ? WHERE uid = ?');
+    expect(upd?.params).toEqual(['小红', 5]);
+  });
+
+  it('PUT：管理员改名且昵称仍等于旧用户名 → 昵称同步跟随，避免显示名停在旧名', async () => {
+    const { env, calls } = makeEnv();
+    const res = await app.request('/api/admin/users/5', { method: 'PUT', headers: wh(await token()), body: JSON.stringify({ username: 'newname' }) }, env);
+    expect((await jsonOf(res)).code).toBe(Code.OK);
+    const upd = calls.find((c) => /UPDATE bbs_user SET username/.test(c.sql));
+    expect(upd?.sql).toBe('UPDATE bbs_user SET username = ?, nickname = ? WHERE uid = ?');
+    expect(upd?.params).toEqual(['newname', 'newname', 5]);
+  });
+
   it('PUT：无变化字段 → VALIDATION_ERROR', async () => {
     const { env, calls } = makeEnv();
     const res = await app.request('/api/admin/users/5', { method: 'PUT', headers: wh(await token()), body: JSON.stringify({ gid: 101 }) }, env);
@@ -126,6 +144,67 @@ describe('用户管理（T3-6）', () => {
     const res = await app.request('/api/admin/users/1', { method: 'DELETE', headers: wh(await token()) }, env);
     expect((await jsonOf(res)).code).toBe(Code.NO_PERMISSION);
     expect(calls.some((c) => /DELETE FROM bbs_user/.test(c.sql))).toBe(false);
+  });
+
+  /* A1：全站 ops（fid=0）在 adminGuard 里 all=true，但绝不能进用户管理——
+     否则可给自己建/改 gid=1 超管账号实现持久化提权。与 staff.ts 一样只认 isGidAdmin。 */
+  async function opsToken() {
+    return issueAdminToken(SECRET, 5, 0);
+  }
+  function opsRules(): SqlRule[] {
+    return [
+      { test: /SELECT gid,token_version FROM bbs_user/, first: { gid: 101, token_version: 0 } },
+      { test: /FROM bbs_staff_role/, rows: [{ fid: 0 }] },
+      ...baseRules(),
+    ];
+  }
+
+  it('A1：全站 ops 改自己 gid=1 → 403，且 UPDATE 未发生', async () => {
+    const { env, calls } = makeEnv(opsRules());
+    const res = await app.request('/api/admin/users/5', {
+      method: 'PUT', headers: wh(await opsToken()), body: JSON.stringify({ gid: 1 }),
+    }, env);
+    expect(res.status).toBe(403);
+    expect((await jsonOf(res)).code).toBe(Code.NO_PERMISSION);
+    expect(calls.some((c) => /UPDATE bbs_user SET/.test(c.sql))).toBe(false);
+  });
+
+  it('A1：全站 ops 建 gid=1 账号 → 403，且 INSERT 未发生', async () => {
+    const { env, calls } = makeEnv(opsRules());
+    const res = await app.request('/api/admin/users', {
+      method: 'POST', headers: wh(await opsToken()), body: JSON.stringify({ email: 'new@user.com', username: 'newbie', password: PWH, gid: 1 }),
+    }, env);
+    expect(res.status).toBe(403);
+    expect((await jsonOf(res)).code).toBe(Code.NO_PERMISSION);
+    expect(calls.some((c) => /INSERT INTO bbs_user/.test(c.sql))).toBe(false);
+  });
+
+  it('A1：全站 ops 删除用户 → 403', async () => {
+    const { env, calls } = makeEnv(opsRules());
+    const res = await app.request('/api/admin/users/5', { method: 'DELETE', headers: wh(await opsToken()) }, env);
+    expect(res.status).toBe(403);
+    expect(calls.some((c) => /DELETE FROM bbs_user/.test(c.sql))).toBe(false);
+  });
+
+  it('A1：真超管可将他人设为 gid=1（目标组存在校验通过）', async () => {
+    const { env, calls } = makeEnv();
+    const res = await app.request('/api/admin/users/5', {
+      method: 'PUT', headers: wh(await token()), body: JSON.stringify({ gid: 1 }),
+    }, env);
+    expect((await jsonOf(res)).code).toBe(Code.OK);
+    const upd = calls.find((c) => /UPDATE bbs_user SET gid = \?/.test(c.sql));
+    expect(upd?.params).toEqual([1, 5]);
+  });
+
+  it('PUT：gid 指向不存在的用户组 → NOT_FOUND', async () => {
+    const rs = baseRules();
+    rs.find((r) => /SELECT gid FROM bbs_group WHERE gid/.test(String(r.test)))!.first = null;
+    const { env, calls } = makeEnv(rs);
+    const res = await app.request('/api/admin/users/5', {
+      method: 'PUT', headers: wh(await token()), body: JSON.stringify({ gid: 999 }),
+    }, env);
+    expect((await jsonOf(res)).code).toBe(Code.NOT_FOUND);
+    expect(calls.some((c) => /UPDATE bbs_user SET/.test(c.sql))).toBe(false);
   });
 
   it('DELETE：普通用户级联删', async () => {

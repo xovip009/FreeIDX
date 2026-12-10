@@ -8,8 +8,9 @@
  * 从而拿到新的 assets 版本。文案复用既有词条，不新增 i18n 键。
  */
 import { Component, type ErrorInfo, type ReactNode } from 'react';
-import { uiT } from '../lib/api';
+import { apiSend, uiT } from '../lib/api';
 import { isChunkLoadError, reloadForNewAssets } from '../lib/chunk-reload';
+import { visitorId } from '../lib/telemetry-id';
 
 interface Props {
   children: ReactNode;
@@ -18,6 +19,9 @@ interface Props {
 interface State {
   error: Error | null;
 }
+
+/** 单次挂载只上报一次：StrictMode / 同类错误连锁触发不重复占用遥测冷却窗口 */
+let reportedThisSession = false;
 
 export class ErrorBoundary extends Component<Props, State> {
   state: State = { error: null };
@@ -29,6 +33,20 @@ export class ErrorBoundary extends Component<Props, State> {
   componentDidCatch(error: Error, info: ErrorInfo): void {
     // 保留到控制台便于线上排查（接入 Sentry 之类的观测点也在这里）
     console.error('[ui] render crashed:', error, info.componentStack);
+
+    /**
+     * 渲染期异常不会冒泡到 window.onerror（React 自己 catch 了），Telemetry 的 js_error 采集器
+     * 覆盖不到这类崩溃。这里补一条显式上报，复用现有遥测端点与冷却，不需要新表/新接口。
+     * 只报 kind 不带磁盘路径等细节：message 可能含内部信息，绝不上送原文（同兜底页口径）。
+     * fail-soft：上报失败一律静默，绝不因观测影响已经崩溃的页面。
+     */
+    if (!reportedThisSession) {
+      reportedThisSession = true;
+      void apiSend('POST', '/api/telemetry', {
+        vid: visitorId(),
+        items: [{ kind: 'js_error', value: 0 }],
+      }).catch(() => undefined);
+    }
     /**
      * chunk 取不到（旧 hash 失效 / 资产未上传 / 被 HTML 兜底）时，展示「系统繁忙」没有意义：
      * 唯一有效动作是整页刷新拿新 assets。reloadForNewAssets 自带 10s 节流——
@@ -44,9 +62,7 @@ export class ErrorBoundary extends Component<Props, State> {
       <div className="flex min-h-screen items-center justify-center bg-canvas p-6">
         <div className="w-full max-w-md rounded-[4px] border border-zh-line bg-card p-6 text-center">
           <p className="text-base font-medium text-foreground">{uiT('err_system_busy')}</p>
-          <pre className="mt-3 max-h-32 overflow-auto rounded-[4px] bg-canvas p-2 text-left text-xs text-muted-foreground">
-            {error.message}
-          </pre>
+          {/* 原始 error.message 只写控制台：可能含内部路径 / 接口细节，不直接展示给终端用户 */}
           <button
             type="button"
             className="mt-4 inline-flex h-9 items-center rounded-[4px] bg-brand px-4 text-sm text-white"

@@ -173,15 +173,22 @@ async function checkinWeek(db: D1b, uid: number): Promise<CheckinWeek> {
   return { todayIndex, week };
 }
 
-/** 签到状态（viewer 相关）：今日是否已签 + 累计签到天数 + 本周七天标记 */
-export async function checkinStatus(db: D1b, uid: number): Promise<{ checked: boolean; days: number } & CheckinWeek> {
+/** 签到状态（viewer 相关）：今日是否已签 + 累计/连续签到天数 + 本周七天标记 */
+export async function checkinStatus(db: D1b, uid: number): Promise<{ checked: boolean; days: number; streak: number } & CheckinWeek> {
   const day = dayNo(Math.floor(Date.now() / 1000));
-  const [today, total, week] = await Promise.all([
+  // 连续天数从最近 60 天记录倒推：无需新表/迁移，且断签后自然归零。
+  const [today, total, week, recent] = await Promise.all([
     db.prepare<{ uid: number }>('SELECT uid FROM bbs_checkin WHERE uid = ? AND day = ?').bind(uid, day).first<{ uid: number }>(),
     db.prepare<{ c: number }>('SELECT COUNT(*) AS c FROM bbs_checkin WHERE uid = ?').bind(uid).first<{ c: number }>(),
     checkinWeek(db, uid),
+    db.prepare<{ day: number }>('SELECT day FROM bbs_checkin WHERE uid = ? AND day >= ? ORDER BY day DESC LIMIT 60')
+      .bind(uid, day - 59).all(),
   ]);
-  return { checked: !!today, days: Number(total?.c ?? 0), ...week };
+  const signed = new Set((recent.results ?? []).map((r) => Number(r.day)));
+  let streak = 0;
+  // 今日未签则从昨天起算（仍展示昨日的连续成绩），今日已签则从今日起算。
+  for (let d = signed.has(day) ? day : day - 1; signed.has(d); d--) streak++;
+  return { checked: !!today, days: Number(total?.c ?? 0), streak, ...week };
 }
 
 /** 今日签到者列表：卡头「今日共 N 人签到」+ 签到者头像/昵称/时间/金币，≤10 条按时间倒序 */

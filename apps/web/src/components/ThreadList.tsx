@@ -9,13 +9,15 @@
  */
 import { useMemo } from 'react';
 import { Link, useNavigate } from 'react-router';
-import { CONTENT_LANG_NATIVE_NAMES, type ContentLang, type ForumNode, type ThreadListItem } from '@freeidx/shared';
+import { CONTENT_LANG_NATIVE_NAMES, forumIconOf, type ContentLang, type ForumNode, type ThreadListItem } from '@freeidx/shared';
 import { fmtDate, threadThumbSrc } from '../lib/api';
+import { themedAsset } from '../lib/asset-url';
 import { Avatar } from './Avatar';
 import { Icon } from './icons';
 import { VBadge } from './VBadge';
 import { Pill, TagBadge, cx } from './ui';
 import { Highlight } from './Highlight';
+import { ContentLangHint } from './ContentLangHint';
 import { useReadUnread } from '../hooks/useReadUnread';
 import { useAuth } from '../store/auth';
 import { useForumName, useT } from '../lib/i18n';
@@ -101,7 +103,7 @@ function TagItems({ th }: { th: ThreadListItem }) {
   return (
     <>
       {names.map((n) => (
-        <TagBadge key={n} name={n} style={defs.get(n) ?? 'primary'} to={`/forum/${th.fid}?tag=${encodeURIComponent(n)}`} />
+        <TagBadge key={n} name={n} style={defs.get(n) ?? 'primary'} to={`/tags/${encodeURIComponent(n)}`} />
       ))}
     </>
   );
@@ -112,7 +114,8 @@ function TagRow({ th }: { th: ThreadListItem }) {
   const names = th.tags ? th.tags.split(',').filter(Boolean) : [];
   /* 内容语言徽标（原生名）：与标签并列，空 lang 不占位（存量帖零残留） */
   const langName = th.lang ? CONTENT_LANG_NATIVE_NAMES[th.lang as ContentLang] : '';
-  if (!names.length && !langName) return null;
+  const showLang = Boolean(langName || th.lang);
+  if (!names.length && !showLang) return null;
   return (
     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
       {langName && (
@@ -123,6 +126,7 @@ function TagRow({ th }: { th: ThreadListItem }) {
           {langName}
         </span>
       )}
+      <ContentLangHint lang={th.lang} />
       {names.length > 0 && <TagItems th={th} />}
     </div>
   );
@@ -142,7 +146,7 @@ function ForumChip({ th, forum }: { th: ThreadListItem; forum?: ForumNode }) {
       {forum?.iconUrl ? (
         <img src={forum.iconUrl} alt="" className="size-4 shrink-0 rounded-[3px] object-contain" loading="lazy" />
       ) : (
-        <Icon name="folder" className="size-3.5 shrink-0" />
+        <Icon name={forumIconOf(name)} className="size-3.5 shrink-0" />
       )}
       <span className="max-w-[8rem] truncate">{name}</span>
     </Link>
@@ -169,7 +173,7 @@ function ImageRow({ th, pic }: { th: ThreadListItem; pic: number }) {
               decoding="async"
               className="block h-[100px] w-full rounded-[4px] object-cover"
               onError={(e) => {
-                e.currentTarget.src = '/theme-light/errpic.webp';
+                e.currentTarget.src = themedAsset('/theme-light/errpic.webp');
               }}
             />
           </Link>

@@ -80,10 +80,8 @@ export function GroupEditPage() {
       <TabBar active="group" items={USER_TABS.map((x) => ({ k: x.k, to: x.to, text: t(x.textKey, x.fallback) }))} />
       {save.flash && <Alert tone={save.flash.tone}>{save.flash.text}</Alert>}
 
-      <Card>
-        <h4 className="mb-0 text-[1.1rem] font-normal leading-[1.2]">
-          {t('group_edit', '用户组编辑')} - {form.name}
-        </h4>
+      {/* 标题走 Card 卡头（v2.6.10 吸顶） */}
+      <Card title={`${t('group_edit', '用户组编辑')} - ${form.name}`}>
         <Field label={t('group_name', '用户组名')} htmlFor="g-name">
           <Input id="g-name" value={form.name} onChange={(e) => setName(e.target.value)} />
         </Field>

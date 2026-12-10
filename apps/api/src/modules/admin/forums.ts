@@ -423,7 +423,7 @@ export function adminForumRoutes(): Hono<ReadEnv> {
       params.push(uid);
     }
     // 主题发帖 IP 库里是整数列 bbs_thread.userip（无 create_ip 列）；
-    // ipToLong 对 IPv6/非法串回 0，而 0 正是「未记录 IP」行的存量值 → 只在解出合法 IPv4 时才加条件，防误命中
+    // ipToLong 对 IPv6 回折叠标记值、非法串回 0，而 0 正是「未记录 IP」行的存量值 → 只在解出合法 IP 时才加条件，防误命中
     const createIp = String(c.req.query('create_ip') ?? '').trim();
     if (createIp) {
       const ipLong = ipToLong(createIp);

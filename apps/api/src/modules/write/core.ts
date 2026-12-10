@@ -26,6 +26,7 @@ import type { D1b, Stmt } from '../../core/db';
 import type { Cache } from '../../core/cache';
 import type { Env } from '../../types/env';
 import { postMessageFmt, MESSAGE_MAX_CHARS } from '../../core/fmt';
+import { firstBadWord, parseModWords } from '../moderation/core';
 import { forumAccessMod, forumAccessUser, type AccessCtx } from '../../core/access';
 import { forumLangOf, loadForumlist, loadGrouplist, loadSetting, makeAccessCtx } from '../../core/loaders';
 import { CheckStatus, canSeeUnapproved, checkOrNot, hasSeeCheck, shouldBlockUnapproved } from '../../core/check';
@@ -36,7 +37,8 @@ import { QUICK_REPLY_EXT_ID, QUICK_REPLY_MANIFEST } from '../../extensions/legac
 import { LIGHT_EXT_ID, parseLightConfig } from '../../extensions/light';
 import { maybeBackfillThreadSummary } from '../../extensions/ai';
 import { grantForPost, postCreditGate, upgradeGroupByCredits } from '../../core/points';
-import { NoticeType, noticeAtHtml, noticeQuoteHtml, noticeReplyHtml, noticeSend } from '../../core/notice';
+import { NoticeType, noticeAtHtml, noticeQuoteHtml, noticeReplyHtml, noticeSendMany } from '../../core/notice';
+import { scheduleNoticeMails } from '../../core/mail-notify';
 import { banMessage } from '../../core/ban';
 import { associateAttachments } from '../attach/routes';
 import { localizeRemoteImages } from '../attach/remote';
@@ -94,6 +96,40 @@ export interface ReplyDraft {
 
 const now = (): number => Math.floor(Date.now() / 1000);
 const codeLen = (s: string): number => [...s].length;
+
+/**
+ * B3 敏感词闸门（写侧定稿前）：从 bbs_kv 的 mod_words 读词表，命中即拒。
+ * 词表为空/读取失败 = 放行（fail-open，与频控同口径，绝不因缓存抖动阻断发帖）。
+ * 管理员与版主豁免（他们可能需要引用违规词做说明），gid ≤ 2 放行。
+ */
+async function assertNoBadWord(
+  deps: WriteDeps,
+  text: string,
+  gid: number,
+  t: ApiT,
+  ctx?: { uid?: number; scene?: string; tid?: number },
+): Promise<void> {
+  if (gid <= 2) return;
+  try {
+    const row = await deps.db.prepare<{ v: string }>('SELECT v FROM bbs_kv WHERE k = ?').bind('mod_words').first<{ v: string }>();
+    const bad = firstBadWord(text, parseModWords(row?.v));
+    if (bad) {
+      // B2 命中日志（fail-soft）：仅记录词/场景/操作者，不阻断拒绝主流程
+      try {
+        await deps.db
+          .prepare('INSERT INTO bbs_sensitive_hit (word,uid,scene,tid,create_date) VALUES (?,?,?,?,?)')
+          .bind(bad, ctx?.uid ?? 0, ctx?.scene ?? '', ctx?.tid ?? 0, now())
+          .run();
+      } catch {
+        /* 日志失败不影响拦截 */
+      }
+      throw new AppError(Code.VALIDATION_ERROR, t('write.badWord'), { word: bad });
+    }
+  } catch (e) {
+    if (e instanceof AppError) throw e;
+    console.warn('[mod-words] read failed, fail-open:', e instanceof Error ? e.message : e);
+  }
+}
 
 /* ----------------------------- 身份与写入闸门 ----------------------------- */
 
@@ -232,13 +268,17 @@ export async function upgradeAfterGrant(
 }
 
 /** 回帖消息：主题作者评论通知 + 引用通知（type=2）；待审回帖不发（会绕过审核触达） */
-/** 解析正文中的 @提及用户名（去重、去空；仅匹配 2-20 码点的非空白词元） */
+/** 解析正文中的 @提及用户名（去重、去空；仅匹配 2-20 码点的非空白词元）。超限截断防通知风暴 */
+const MAX_AT_NAMES = 20;
+/** D1 变量上限保守值：IN (...) 分批查询，避免大列表撑爆占位符 */
+const AT_QUERY_CHUNK = 100;
+
 function parseAtNames(message: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   const re = /@([^\s@<>]{2,20})/g;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(message))) {
+  while ((m = re.exec(message)) && out.length < MAX_AT_NAMES) {
     const name = m[1]?.trim() ?? '';
     if (name && !seen.has(name)) {
       seen.add(name);
@@ -248,8 +288,9 @@ function parseAtNames(message: string): string[] {
   return out;
 }
 
-async function sendReplyNotices(
-  core: { db: D1b; cache: Cache },
+/** B4：评论/引用/@通知合并为一次 DB.batch；reply_to_nid 作为过审补发的去重标记 */
+async function buildReplyNoticeItemsFromPost(
+  core: { db: D1b },
   o: {
     tid: number;
     pid: number;
@@ -263,46 +304,152 @@ async function sendReplyNotices(
     ts: number;
   },
   t: ApiT,
-): Promise<void> {
+): Promise<import('../../core/notice').NoticeItem[]> {
+  const items: import('../../core/notice').NoticeItem[] = [];
   if (o.quoteUid !== o.threadUid) {
-    await noticeSend(core.db, {
+    items.push({
       fromuid: o.fromUid,
       recvuid: o.threadUid,
       type: NoticeType.COMMENT,
       message: noticeReplyHtml(o.tid, o.subject, o.pid, o.message, t),
       ts: o.ts,
+      replyToNid: o.pid,
     });
   }
   if (o.quoteUid > 0) {
-    await noticeSend(core.db, {
+    items.push({
       fromuid: o.fromUid,
       recvuid: o.quoteUid,
       type: NoticeType.COMMENT,
       message: noticeQuoteHtml(o.tid, o.subject, o.pid, o.quoteMessage, o.message, t),
       ts: o.ts,
+      replyToNid: o.pid,
     });
   }
   /* B3 @我通知：解析正文 @提及，通知被@且未在回复/引用通知中重复触达的用户 */
   const atNames = parseAtNames(o.message);
   if (atNames.length) {
-    const ph = atNames.map(() => '?').join(',');
-    const rows = await core.db
-      .prepare<{ uid: number; username: string }>(`SELECT uid, username FROM bbs_user WHERE username IN (${ph})`)
-      .bind(...atNames)
-      .all();
-    const targets = rows.results
-      .map((r) => ({ uid: Number(r.uid), username: String(r.username) }))
-      .filter((x) => x.uid > 0 && x.uid !== o.fromUid && x.uid !== o.threadUid && x.uid !== o.quoteUid);
+    const seenUids = new Set<number>([o.fromUid, o.threadUid, o.quoteUid]);
+    const targets: { uid: number; username: string }[] = [];
+    for (let i = 0; i < atNames.length; i += AT_QUERY_CHUNK) {
+      const part = atNames.slice(i, i + AT_QUERY_CHUNK);
+      const ph = part.map(() => '?').join(',');
+      const rows = await core.db
+        .prepare<{ uid: number; username: string }>(`SELECT uid, username FROM bbs_user WHERE username IN (${ph})`)
+        .bind(...part)
+        .all();
+      for (const r of rows.results) {
+        const uid = Number(r.uid);
+        if (uid > 0 && !seenUids.has(uid)) {
+          seenUids.add(uid);
+          targets.push({ uid, username: String(r.username) });
+        }
+      }
+    }
     for (const x of targets) {
-      await noticeSend(core.db, {
+      items.push({
         fromuid: o.fromUid,
         recvuid: x.uid,
         type: NoticeType.AT,
         message: noticeAtHtml(o.tid, o.subject, o.pid, o.fromUid, o.fromUsername, o.message, t),
         ts: o.ts,
+        replyToNid: o.pid,
       });
     }
   }
+  return items;
+}
+
+/** B4 写路径包装：构造通知项后落库（回复刚发布时直接发送，无需审核补发的同批需求） */
+async function sendReplyNotices(
+  core: { db: D1b },
+  o: Parameters<typeof buildReplyNoticeItemsFromPost>[1],
+  t: ApiT,
+  deps?: WriteDeps,
+): Promise<void> {
+  const items = await buildReplyNoticeItemsFromPost(core, o, t);
+  await noticeSendMany(core.db, items);
+  // C1 即时邮件：仅已订阅用户收到，waitUntil 旁路不阻塞回帖响应（fail-soft）
+  if (deps && items.length) {
+    scheduleNoticeMails(deps, items.map((it) => ({ recvuid: it.recvuid, message: it.message, type: it.type ?? 0 })), t);
+  }
+}
+
+/**
+ * B5：待审回帖过审后补发通知，前台 /api/check 与后台 /api/admin/check/batch 共用本实现。
+ * 幂等键：通知的 reply_to_nid 记为 pid，已发过则整段跳过（拒绝→再过审不重复触达）。
+ * 调用方在审核 batch 成功后以 try/catch fail-soft 调用，通知失败不改变审核结果。
+ */
+export async function sendReplyNoticesById(db: D1b, pid: number, t: ApiT): Promise<void> {
+  const items = await buildReplyNoticeItems(db, pid, t);
+  if (items.length) await noticeSendMany(db, items);
+}
+
+/**
+ * 构造待审回帖过审后应补发的通知项（不写库）：审核路由把通知 INSERT 与 posts+1/尾列写进同一 batch。
+ * 先读 bbs_notice 做快速跳过（省掉后续 SELECT），真正的并发去重由 noticeStmts 的 WHERE NOT EXISTS 保证。
+ */
+export async function buildReplyNoticeItems(
+  db: D1b,
+  pid: number,
+  t: ApiT,
+): Promise<import('../../core/notice').NoticeItem[]> {
+  const sent = await db
+    .prepare<{ x: number }>('SELECT 1 AS x FROM bbs_notice WHERE reply_to_nid = ? LIMIT 1')
+    .bind(pid)
+    .first<{ x: number }>();
+  if (sent) return [];
+
+  interface ReplyNoticeRow {
+    tid: number;
+    from_uid: number;
+    message: string;
+    quotepid: number;
+    create_date: number;
+    from_username: string;
+    thread_uid: number;
+    subject: string;
+  }
+  const p = await db
+    .prepare<ReplyNoticeRow>(
+      'SELECT p.tid,p.uid AS from_uid,p.message,p.quotepid,p.create_date,' +
+        'u.username AS from_username,th.uid AS thread_uid,th.subject ' +
+        'FROM bbs_post p JOIN bbs_user u ON u.uid = p.uid JOIN bbs_thread th ON th.tid = p.tid ' +
+        'WHERE p.pid = ? AND p.isfirst = 0',
+    )
+    .bind(pid)
+    .first<ReplyNoticeRow>();
+  if (!p) return [];
+
+  let quoteUid = 0;
+  let quoteMessage = '';
+  const quotepid = Number(p.quotepid ?? 0);
+  if (quotepid > 0) {
+    const q = await db
+      .prepare<{ uid: number; message: string }>('SELECT uid,message FROM bbs_post WHERE pid = ? AND ok = 1')
+      .bind(quotepid)
+      .first<{ uid: number; message: string }>();
+    if (q) {
+      quoteUid = Number(q.uid);
+      quoteMessage = redactPaidBlocks(String(q.message));
+    }
+  }
+  return buildReplyNoticeItemsFromPost(
+    { db },
+    {
+      tid: Number(p.tid),
+      pid,
+      fromUid: Number(p.from_uid),
+      fromUsername: String(p.from_username ?? ''),
+      threadUid: Number(p.thread_uid),
+      subject: String(p.subject ?? ''),
+      message: String(p.message ?? ''),
+      quoteUid,
+      quoteMessage,
+      ts: Number(p.create_date) || Math.floor(Date.now() / 1000),
+    },
+    t,
+  );
 }
 
 /** SEO 产物旁路：未绑定 R2 直接跳过（与 scheduleSeo 同口径，但不依赖 Hono Context） */
@@ -357,6 +504,8 @@ export async function createThreadCore(
   const doctype = Number(draft.doctype ?? 0);
   if (doctype > 10) throw new AppError(Code.VALIDATION_ERROR, t('write.doctypeUnsupported'));
   if (codeLen(message) > MESSAGE_MAX_CHARS) throw new AppError(Code.FORM_MESSAGE_TOO_LONG, t('write.contentTooLong'));
+  // B3 敏感词：标题与正文都查（管理员/版主豁免）
+  await assertNoBadWord(deps, `${subject} ${message}`, viewer.gid, t, { uid: viewer.uid, scene: 'thread' });
 
   // 外链图片转存：写时定稿前下载到 R2 并把 src 改写为站内地址（失败保留外链，不阻断发帖）
   const localized = await localizeRemoteImages({ db: deps.db, env: deps.env }, { uid: viewer.uid, message });
@@ -507,6 +656,7 @@ export async function createReplyCore(
   if (!message.trim()) throw new AppError(Code.VALIDATION_ERROR, t('write.contentRequired'));
   const doctype = Number(draft.doctype ?? 0);
   if (codeLen(message) > MESSAGE_MAX_CHARS) throw new AppError(Code.FORM_MESSAGE_TOO_LONG, t('write.contentTooLong'));
+  await assertNoBadWord(deps, message, viewer.gid, t, { uid: viewer.uid, scene: 'post' });
 
   // 外链图片转存：写时定稿前下载到 R2 并把 src 改写为站内地址（失败保留外链，不阻断回帖）
   const localized = await localizeRemoteImages({ db: deps.db, env: deps.env }, { uid: viewer.uid, message });
@@ -561,11 +711,27 @@ export async function createReplyCore(
   } else {
     replyStmts.push(
       deps.db
-        .prepare('UPDATE bbs_thread SET posts = posts + 1, lastpid = ?, lastuid = ?, last_date = ?, lastusername = ? WHERE tid = ?')
-        .bind(pid, viewer.uid, ts, viewer.username, tid) as unknown as Stmt,
+        // B2 单调守卫：只有 pid 严格大于当前 lastpid 才能覆盖尾列，并发乱序时的旧 pid 不得回退。
+        .prepare('UPDATE bbs_thread SET posts = posts + 1, lastpid = ?, lastuid = ?, last_date = ?, lastusername = ? WHERE tid = ? AND lastpid < ?')
+        .bind(pid, viewer.uid, ts, viewer.username, tid, pid) as unknown as Stmt,
+      // 与上条互补：乱序旧 pid 不得改尾列，但 posts 仍要 +1。
+      // 用 > 而非 >=：正常路径上条已把 lastpid 置成本 pid，此处 > pid 为假，不会重复 +1。
+      deps.db
+        .prepare('UPDATE bbs_thread SET posts = posts + 1 WHERE tid = ? AND lastpid > ?')
+        .bind(tid, pid) as unknown as Stmt,
     );
   }
-  await deps.db.batch(replyStmts);
+  try {
+    await deps.db.batch(replyStmts);
+  } catch (e) {
+    // B3：bbs_post INSERT 是独立提交（RETURNING pid 需前置），batch 失败时它不会随事务回滚。
+    // 对齐发主题路径：手动删掉刚插入的楼层，避免留下 ok=1 但无计数/积分/通知的孤儿楼层。
+    // batch 内的中间行（bbs_mypost/计数/尾列）随事务回滚，无需逐个补偿。
+    await deps.db
+      .batch([deps.db.prepare('DELETE FROM bbs_post WHERE pid = ?').bind(pid) as unknown as Stmt])
+      .catch(() => undefined);
+    throw e;
+  }
 
   await patchRuntime(deps, { posts: 1, todayposts: 1 });
   await deps.cache.del('forumlist');
@@ -575,22 +741,28 @@ export async function createReplyCore(
   const gain = await grantForPost(core, { uid: viewer.uid, isfirst: 0, pid, ts });
   await upgradeAfterGrant(core, viewer.uid, ctx.grouplist, viewer.gid);
   if (!replyPending) {
-    await sendReplyNotices(
-      core,
-      {
-        tid,
-        pid,
-        fromUid: viewer.uid,
-        fromUsername: viewer.username,
-        threadUid: Number(thread.uid),
-        subject: String(thread.subject),
-        message,
-        quoteUid,
-        quoteMessage,
-        ts,
-      },
-      t,
-    );
+    // B4：通知是旁路。回帖已提交成功，通知失败不得把整个回帖接口变成 500（孤儿回帖）。
+    try {
+      await sendReplyNotices(
+        core,
+        {
+          tid,
+          pid,
+          fromUid: viewer.uid,
+          fromUsername: viewer.username,
+          threadUid: Number(thread.uid),
+          subject: String(thread.subject),
+          message,
+          quoteUid,
+          quoteMessage,
+          ts,
+        },
+        t,
+        deps,
+      );
+    } catch (e) {
+      console.warn('[write] reply notices failed (fail-soft):', e);
+    }
   }
   scheduleSeo(deps, tid, 'gen');
   return { pid, gain, pending: replyPending };

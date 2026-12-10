@@ -6,6 +6,7 @@ import type { Context } from 'hono';
 import { Code } from '@freeidx/shared';
 import { BudgetError } from '../core/db/budget';
 import { t0, type ApiT } from '../core/i18n';
+import { errorKindOf, normalizePath, recordBackendError } from '../core/error-metrics';
 
 /** 翻译器兜底：i18n 中间件之前的异常（t 未挂载）按 zh-cn 取词 */
 const tOf = (c: Context): ApiT => ((c as unknown as { get: (k: string) => unknown }).get('t') as ApiT | undefined) ?? t0;
@@ -28,10 +29,26 @@ export function ok(c: Context, message = 'ok', extra: Record<string, unknown> = 
   return c.json({ code: Code.OK, message, ...extra });
 }
 
+/** C3：错误分类埋点，waitUntil 异步落 D1，绝不阻塞错误响应 */
+function trackError(err: Error, c: Context, isApp: boolean, isBudget: boolean): void {
+  try {
+    const db = (c as unknown as { get: (k: string) => unknown }).get('db') as Parameters<typeof recordBackendError>[0] | undefined;
+    if (!db) return;
+    const kind = errorKindOf(err, isApp, isBudget);
+    const task = recordBackendError(db, kind, normalizePath(c.req.path));
+    const ctx = c.executionCtx as { waitUntil?: (p: Promise<unknown>) => void } | undefined;
+    if (ctx?.waitUntil) ctx.waitUntil(task);
+    else void task;
+  } catch {
+    /* 遥测失败不影响错误响应 */
+  }
+}
+
 export function handleError(err: Error, c: Context) {
   // 抛出的 AppError 会被 Hono 在链路内消化成响应（中间件拿得到），故显式声明不可缓存，
   // 防止 NOT_FOUND/NO_PERMISSION/系统异常 信封被边缘缓存在 TTL 窗口内放大成全站故障
   c.header('Cache-Control', 'no-store');
+  trackError(err, c, err instanceof AppError, err instanceof BudgetError);
   // 免费层预算耗尽（D1 单次 50 条查询 / 单次 50 子请求）：属「容量瞬时打满」而不是代码缺陷，
   // 是可自愈的（下次请求通常就恢复），故给专门的告警 + Retry-After + 友好文案，
   // 而不是通用「服务器错误」——后者既误导用户，也让运维无法从日志定位是哪条热点路径。

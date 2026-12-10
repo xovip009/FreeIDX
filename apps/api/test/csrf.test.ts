@@ -38,6 +38,11 @@ describe('csrf double-submit', () => {
     expect(await code(res)).toBe(-6);
   });
 
+  it('D2 插件写路由 /ai/chat 同样纳入 CSRF（无令牌 → -6）', async () => {
+    const res = await app.request('/ai/chat', { method: 'POST' }, envFor().env as never);
+    expect(await code(res)).toBe(-6);
+  });
+
   it('cookie 与头一致 → 放行（越过 CSRF，进入写路由后因未登录 -1）', async () => {
     const token = 'a'.repeat(32);
     const res = await app.request('/api/threads', {
@@ -63,13 +68,51 @@ describe('csrf double-submit', () => {
     expect(await code(res)).toBe(-6);
   });
 
-  it('/api/auth/* 豁免（游客登录链）', async () => {
+  it('/api/auth/* 游客认证链豁免（login/register/email-code/password-reset/mfa-verify）', async () => {
+    // 逐端点验证：无 CSRF 凭证也应进入路由（而非 -6）；断言「不是 -6」即可，
+    // 具体业务码由各路由自身参数校验决定（避免依赖下游 fake-D1 规则）。
+    const cases = [
+      ['/api/auth/login', {}],
+      ['/api/auth/register', {}],
+      ['/api/auth/email-code', { scene: 'register', email: '' }],
+      ['/api/auth/password-reset/request', { email: '' }],
+      ['/api/auth/password-reset/confirm', { email: '', token: '', password: '' }],
+      ['/api/auth/mfa/verify', { ticket: '', code: '' }],
+      ['/api/auth/admin-token', {}],
+    ] as const;
+    for (const [path, body] of cases) {
+      const res = await app.request(
+        path,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) },
+        envFor().env as never,
+      );
+      expect(await code(res), `${path} 应豁免 CSRF`).not.toBe(Code.CSRF_FAILED);
+    }
+  });
+
+  it('A1：MFA 管理端点与 logout 是登录态写操作，无 CSRF 凭证 → -6', async () => {
+    for (const [path, method] of [
+      ['/api/auth/mfa/setup', 'POST'],
+      ['/api/auth/mfa/enable', 'POST'],
+      ['/api/auth/mfa/disable', 'POST'],
+      ['/api/auth/logout', 'DELETE'],
+    ] as const) {
+      const res = await app.request(
+        path,
+        { method, headers: { 'content-type': 'application/json' }, body: method === 'POST' ? '{}' : undefined },
+        envFor().env as never,
+      );
+      expect(await code(res), `${path} 必须校验 CSRF`).toBe(Code.CSRF_FAILED);
+    }
+  });
+
+  it('A1：MFA 管理端点凭证一致 → 越过 CSRF 进入路由（未登录 -1）', async () => {
+    const token = 'a'.repeat(32);
     const res = await app.request(
-      '/api/auth/login',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+      '/api/auth/mfa/setup',
+      { method: 'POST', headers: { cookie: `csrf=${token}`, 'X-CSRF-Token': token, 'content-type': 'application/json' }, body: '{}' },
       envFor().env as never,
     );
-    // 进入 login 路由（空账号 → 1003 表单错），证明未被 CSRF 闸门 -6 拦截
-    expect(await code(res)).toBe(Code.FORM_INVALID_EMAIL);
+    expect(await code(res)).toBe(Code.NOT_LOGIN);
   });
 });

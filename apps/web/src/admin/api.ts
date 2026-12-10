@@ -5,6 +5,7 @@
  * 两种都会被 apiGet/apiSend 解成 ApiError，故调用侧统一按 code 判定，不看 HTTP status。
  */
 import { apiGet, apiSend } from '../lib/api';
+import type { CollectionItem } from '../lib/api';
 import type { ModThreadsReq } from '@freeidx/shared';
 import type {
   AdSlotInput,
@@ -139,9 +140,16 @@ export const getPointBalance = (username: string) =>
   apiGet<{ uid: number; username: string; exp: number; golds: number; rmbs: number }>(
     `/api/admin/points/balance?username=${encodeURIComponent(username)}`,
   );
-/** 绝对覆盖三币余额（credits 走差额补 point_log） */
-export const putPointBalance = (input: { username: string; exp: number; golds: number; rmbs: number }) =>
-  apiSend<{ exp: number; golds: number; rmbs: number }>('PUT', '/api/admin/points/balance', input);
+/** 只覆盖用户编辑过的币种（base* 为打开表单时的快照；后端 CAS 失败返回冲突） */
+export const putPointBalance = (input: {
+  username: string;
+  exp: number;
+  golds: number;
+  rmbs: number;
+  baseCredits: number;
+  baseGolds: number;
+  baseRmbs: number;
+}) => apiSend<{ exp: number; golds: number; rmbs: number }>('PUT', '/api/admin/points/balance', input);
 /** 购买主题消费记录（bbs_paylist type=1） */
 export const getPointPaylog = (page = 1) =>
   apiGet<PageData<{ plid: number; tid: number; subject: string; uid: number; username: string; num: number; credit_type: number; paytime: number }>>(
@@ -161,11 +169,11 @@ export const getPointRank = (type: 'credits' | 'golds' | 'rmbs', page = 1) =>
     `/api/admin/points/rank?type=${type}&page=${page}`,
   );
 /** password 必须是前端预哈希后的 32 位串（与前台登录同口径，见 shared 的 md5Hex）；gid 缺省 101 */
-export const createUser = (input: { email: string; username: string; password: string; gid?: number }) =>
+export const createUser = (input: { email: string; username: string; nickname?: string; password: string; gid?: number }) =>
   apiSend<{ uid: number; gid: number }>('POST', '/api/admin/users', input);
 export const updateUser = (
   uid: number,
-  input: { email?: string; username?: string; gid?: number; password?: string; ok?: number },
+  input: { email?: string; username?: string; nickname?: string; gid?: number; password?: string; ok?: number },
 ) => apiSend<{ uid: number }>('PUT', `/api/admin/users/${uid}`, input);
 /** 硬删除并级联清理主题/帖子/附件；目标是 gid=1 时返回 code -3 '管理员不可删除' */
 export const deleteUser = (uid: number) => apiSend<{ uid: number }>('DELETE', `/api/admin/users/${uid}`);
@@ -306,6 +314,29 @@ export const stepMaintR2 = (prefix: string, pages = 5) =>
   apiSend<{ state: MaintR2State }>('POST', '/api/admin/maintenance/r2/step', { prefix, pages });
 /** 丢弃进度（删除模式中止后也可用它回到未开始） */
 export const resetMaintR2 = (prefix: string) => apiSend<{ prefix: string }>('POST', '/api/admin/maintenance/r2/reset', { prefix });
+
+/** B1/B2 存量 SEO 静态页有界回填：游标持久化，重复调用直到 done=true */
+export interface SeoRebuildProgress {
+  done: boolean;
+  lastCount: number;
+  total: number;
+  cursor: number;
+  skipped?: boolean;
+}
+export const rebuildSeo = (body: { limit?: number; reset?: boolean } = {}) =>
+  apiSend<SeoRebuildProgress>('POST', '/api/admin/seo/rebuild', body);
+
+/** C1 存量附件中尺寸回填：服务端扫描缺失 + 校验落盘，浏览器负责 canvas 缩放 */
+export interface WidePending {
+  list: number[];
+  cursor: number;
+  done: boolean;
+  skipped?: boolean;
+}
+export const getWidePending = (cursor = 0, limit = 20) =>
+  apiGet<WidePending>(`/api/admin/attach/wide/pending?cursor=${cursor}&limit=${limit}`);
+export const putWideWebp = (aid: number, base64: string) =>
+  apiSend<{ ok: boolean; aid?: number }>('POST', '/api/admin/attach/wide', { aid, wide: base64 });
 
 /**
  * 后台二次验证重签 admin_at。路径挂在 `/api/auth/*` 而非 `/api/admin/*`——
@@ -450,3 +481,140 @@ export const setVUser = (input: { username: string; v: string }) =>
 export const getVSetting = () => apiGet<VFeeSetting>('/api/admin/v/setting');
 /** 保存收费参数（op=2）：count 为非负整数，0 = 申请免费 */
 export const putVSetting = (input: VFeeSetting) => apiSend<VFeeSetting>('PUT', '/api/admin/v/setting', input);
+
+
+/* ------------------------------------------------------------------
+ * A1 访问统计看板 / D1 配置搜索 / D2 配置审计 / D3 高风险操作审计（本项目新增）
+ * ------------------------------------------------------------------ */
+export interface VisitSeriesPoint { day: string; pv: number; uv: number }
+export interface StatsOverview {
+  window: number;
+  today: { pv: number; uv: number };
+  total: { pv: number; uv: number };
+  series: VisitSeriesPoint[];
+  topPages: { path: string; pv: number; uv: number }[];
+  funnel?: {
+    registered: number; firstThread: number; firstReply: number; returned: number;
+    firstThreadRate: number; returnRate: number;
+  };
+  edge?: EdgeOverview;
+}
+/** B4 边缘缓存命中率（0044 bbs_edge_metric 按窗口聚合） */
+export interface EdgeKindStat {
+  kind: string; hit: number; miss: number; stale: number; hitRate: number;
+}
+export interface EdgeOverview {
+  hit: number; miss: number; stale: number; hitRate: number; byKind: EdgeKindStat[];
+}
+export const getStatsOverview = (days: 7 | 30) =>
+  apiGet<StatsOverview>(`/api/admin/stats/overview?days=${days}`);
+
+export interface ConfigHit {
+  extId: string; extName: string; key: string; label: string; type: string; target: 'config' | 'secret';
+}
+export const searchAdminConfig = (q: string) =>
+  apiGet<{ hits: ConfigHit[] }>(`/api/admin/config/search?q=${encodeURIComponent(q)}`);
+
+export interface ConfigAuditRow {
+  id: number; scope: string; target: string; uid: number; action: string;
+  before: Record<string, unknown>; after: Record<string, unknown>; createDate: number;
+}
+export const getConfigAudit = (q: { scope?: string; target?: string; page?: number }) =>
+  apiGet<{ list: ConfigAuditRow[]; total: number; page: number; size: number }>(`/api/admin/config/audit${qs(q)}`);
+
+/** D3 高风险操作审计：删/作废/退款/清空等破坏性动作留痕 */
+export interface ActionAuditRow {
+  id: number; uid: number; action: string; target: string; detail: Record<string, unknown>; createDate: number;
+}
+export const getActionAudit = (q: { page?: number }) =>
+  apiGet<{ list: ActionAuditRow[]; total: number; page: number; size: number }>(`/api/admin/action-audit${qs(q)}`);
+
+/* ------------------------------------------------------------------ *
+ * AI 供应商连通性测试 / 内容治理（举报 + 敏感词）——恢复自早期误回退丢失的导出
+ * ------------------------------------------------------------------ */
+
+/** C3 内容合集 / 专题 后台 CRUD */
+export const getAdminCollections = () => apiGet<{ list: CollectionItem[] }>('/api/admin/collections');
+export const saveAdminCollection = (id: number | null, body: {
+  name: string; slug: string; intro: string; tids: number[]; sort: number; enabled: boolean;
+}) => id ? apiSend<{ slug: string }>('PUT', `/api/admin/collections/${id}`, body)
+       : apiSend<{ slug: string }>('POST', '/api/admin/collections', body);
+export const deleteAdminCollection = (id: number) => apiSend<{ id: number }>('DELETE', `/api/admin/collections/${id}`);
+
+/** AI 模型连通性测试：用已保存的密钥发一次最小请求，不扣积分/不写审计。回包 data.ok/message/model */
+export interface AiTestResult { ok: boolean; message: string; model: string }
+export const testAiProvider = (provider: string) =>
+  apiSend<AiTestResult>('POST', '/api/admin/ai/test', { provider });
+
+/** 举报列表行（对应 bbs_report LEFT JOIN bbs_user） */
+export interface AdminReportRow {
+  id: number; uid: number; tid: number; pid: number; reason: string; status: number;
+  handle_note: string; create_date: number; handle_date: number; reporter: string;
+}
+/** status：0 待处理 / 1 已通过 / 2 已驳回；无 total，靠返回条数判下一页 */
+export const getAdminReports = (q: { status?: number; page?: number; size?: number }) =>
+  apiGet<{ list: AdminReportRow[]; page: number; size: number; status: number }>(`/api/admin/moderation/reports${qs(q)}`);
+export const getModWords = () => apiGet<{ words: string[] }>('/api/admin/moderation/words');
+export const handleReport = (id: number, body: { status: 1 | 2; note?: string }) =>
+  apiSend<{ ok: boolean }>('POST', `/api/admin/moderation/reports/${id}/handle`, body);
+export const saveModWords = (words: string[]) =>
+  apiSend<{ count: number }>('POST', '/api/admin/moderation/words', { words });
+
+/** B2 前端遥测看板：类型汇总 + 按分钟错误曲线 */
+export interface TelemetryOverview {
+  days: number;
+  totals: Record<string, { count: number; avg: number }>;
+  series: { bucket: number; errors: number }[];
+}
+export const getTelemetryOverview = (days: 7 | 30) =>
+  apiGet<TelemetryOverview>(`/api/admin/telemetry?days=${days}`);
+
+/** C3 后端错误率聚合：按类别汇总 + 按分钟曲线 + D1 热点路径 TOP10 */
+export interface BackendErrorOverview {
+  days: number;
+  totals: Record<'budget' | 'app' | 'unhandled', number>;
+  series: { bucket: number; errors: number }[];
+  topPaths?: { path: string; count: number }[];
+}
+export const getBackendErrorOverview = (days: 7 | 30) =>
+  apiGet<BackendErrorOverview>(`/api/admin/error-overview?days=${days}`);
+
+/* ------------------------------------------------------------------ *
+ * B1-B4 内容治理增强：举报闭环 / 词库 CRUD / 角色 / 统一工作台
+ * ------------------------------------------------------------------ */
+
+/** B2 敏感词库结构化条目 */
+export interface SensitiveWordRow {
+  id: number; word: string; level: number; enabled: number; note: string;
+  operator_uid: number; create_date: number; update_date: number;
+}
+export const getSensitiveWords = (q: { q?: string; page?: number; size?: number }) =>
+  apiGet<{ list: SensitiveWordRow[]; total: number; totalPage: number }>(`/api/admin/moderation/words/v2${qs(q)}`);
+export const createSensitiveWord = (body: { word: string; level?: number; enabled?: number; note?: string }) =>
+  apiSend<{ word: string }>('POST', '/api/admin/moderation/words/v2', body);
+export const updateSensitiveWord = (id: number, body: Partial<{ word: string; level: number; enabled: number; note: string }>) =>
+  apiSend<{ ok: boolean }>('PUT', `/api/admin/moderation/words/v2/${id}`, body);
+export const deleteSensitiveWord = (id: number) =>
+  apiSend<{ ok: boolean }>('DELETE', `/api/admin/moderation/words/v2/${id}`);
+export const getSensitiveHits = (q: { page?: number; size?: number }) =>
+  apiGet<{ list: { id: number; word: string; uid: number; scene: string; tid: number; create_date: number }[]; total: number; totalPage: number }>(`/api/admin/moderation/words/hits${qs(q)}`);
+
+/** B3 后台角色 */
+export interface StaffRow {
+  id: number; uid: number; role: 'super' | 'moderator' | 'ops'; fid: number;
+  status: number; operator_uid: number; create_date: number; username: string;
+}
+export const getStaffList = () => apiGet<{ list: StaffRow[] }>('/api/admin/staff');
+export const grantStaff = (body: { uid: number; role: string; fid: number }) =>
+  apiSend<{ ok: boolean; created?: boolean; duplicate?: boolean }>('POST', '/api/admin/staff', body);
+export const revokeStaff = (id: number) => apiSend<{ ok: boolean }>('DELETE', `/api/admin/staff/${id}`);
+export const toggleStaff = (id: number, status: 0 | 1) =>
+  apiSend<{ ok: boolean }>('PUT', `/api/admin/staff/${id}/status`, { status });
+
+/** B4 统一审核工作台 */
+export interface WorkbenchRow {
+  kind: 'thread' | 'post' | 'user' | 'report'; id: number; fid: number;
+  summary: string; reason: string; status: number; create_date: number;
+}
+export const getWorkbench = (q: { kind?: string; page?: number }) =>
+  apiGet<{ kind: string; page: number; total: number; totalPage: number; list: WorkbenchRow[] }>(`/api/admin/workbench${qs(q)}`);

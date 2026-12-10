@@ -20,12 +20,12 @@ run_worker_first = ["/*", "!/assets/*", "!/emoicon/*", "!/avatars/*", "!/theme-l
 [[d1_databases]]
 binding = "DB"
 database_name = "freeidx"
-database_id = "00000000-0000-0000-0000-000000000000" # TODO: wrangler d1 create freeidx 后回填
+database_id = "01721bf4-311e-42f1-b4af-a792b5d28f1b"
 
 [[kv_namespaces]]
 binding = "CACHE" # 代码中经 env.CACHE 访问，保持不变
 # 云端命名空间名用 freeidx-cache（避免与其他项目重名），CI 自动创建/复用
-id = "00000000-0000-0000-0000-000000000000" # TODO: wrangler kv namespace create freeidx-cache 后回填
+id = "ad2531ae1c4e4c50b93ae1a3041ea0ad"
 
 [[r2_buckets]]
 binding = "FILES"
@@ -46,6 +46,8 @@ crons = ["*/5 * * * *", "0 * * * *", "1 3 * * *"]
 # 这里只在后台留空时兜底；两者都空则回落当前请求域名。多域名绑定下无需在此写死域名。
 # 本地开发同理：留空即按请求域（http://localhost:8787）生成链接。
 SITE_URL = ""
+# D1：发布版本号（scripts/package-release.mjs 随 VERSION= 自动同步），仅供 /api/health 监控识别
+APP_VERSION = "2.9.58"
 # 密钥不入库（§13.1）：
 #   wrangler secret put JWT_SECRET      # JWT/HMAC 密钥（含 csrf 签名）
 #   wrangler secret put ADMIN_JWT_SECRET  # 可选但建议：后台轨独立签名密钥；不配则回退 JWT_SECRET
@@ -61,6 +63,10 @@ SITE_URL = ""
 #   注意：走派生密钥时，轮换 JWT_SECRET 会让已存的邮件 API Key 解不开（需重填）；成功保存过 Key 后不要再更换密钥。
 #   这是 Worker 上的 Secret，Dashboard → Workers → freeidx-api → Settings → Variables and secrets 也能加（无需本地 CLI）；
 #   写进 GitHub 仓库的 Actions Secrets 不会生效（deploy.yml 不透传）。
+#   E3 阈值告警（core/cron.ts 的 5min/每日档）：
+#   wrangler secret put ALERT_EMAIL_TO       # 告警收件人，多个用逗号分隔；走后台已配置的 HTTP 邮件账号池发信
+#   wrangler secret put ALERT_WEBHOOK_URL    # 可选：Cloudflare Notifications / 自建 webhook（必须 https）
+#   两者都不配时告警只写 bbs_kv 的 alert:last:5m / alert:last:1d，不会外发（日志会明确标注 kv-only）。
 
 [observability]
 enabled = true

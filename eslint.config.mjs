@@ -8,6 +8,7 @@ export default tseslint.config(
       '**/dist/**',
       '**/.wrangler/**',
       '**/node_modules/**',
+      'apps/dist-worker/**',
       'packages/shared/src/i18n/gen/**',
     ],
   },

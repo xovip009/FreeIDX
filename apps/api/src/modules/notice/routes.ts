@@ -12,11 +12,12 @@ import { Code, PageSize } from '@freeidx/shared';
 import { AppError, ok } from '../../middleware/envelope';
 import { loadViewer } from '../../core/loaders';
 import { cursorCond } from '../../core/db/paginate';
-import { escapeHtml, noticeSend, noticeTypeName, NoticeType } from '../../core/notice';
+import { noticeTypeName, NoticeType } from '../../core/notice';
 import { unescapeHtmlEntities } from '../../core/fmt';
 import type { Stmt } from '../../core/db';
 import type { ReadEnv } from '../shared';
 import { intParam } from '../shared';
+import { sendPmThread } from '../pm/routes';
 
 type Ctx = Context<ReadEnv>;
 
@@ -143,38 +144,16 @@ async function deleteBatch(c: Ctx): Promise<Response> {
 }
 
 /**
- * 发送私信（type=7，正文结构：
- * comment-info 动作行 + single-comment 正文）；不能发给自己；用户输入一律转义后拼受限 HTML。
+ * 旧端点 POST /api/my/notices/pm 保留兼容，但统一走会话化发送：
+ * 同 uid 对 upsert 会话 + 消息带 cid + 尾指针单调。此前它只 INSERT type=7 (cid=0)，
+ * 会话列表/详情按 cid 过滤，导致用户主页「发消息」始终读不出来。
  */
-async function sendPm(c: Ctx): Promise<Response> {
-  const t = c.get('t');
-  const db = c.get('db');
-  const uid = await requireUid(c);
-  let b: { uid?: number; message?: string };
-  try {
-    b = await c.req.json<{ uid?: number; message?: string }>();
-  } catch {
-    throw new AppError(Code.VALIDATION_ERROR, t('common.invalidJson'));
-  }
-  const toUid = Math.max(0, Math.trunc(Number(b.uid ?? 0)));
-  if (toUid === uid) throw new AppError(Code.VALIDATION_ERROR, t('notice.pmSelf'));
-  const message = String(b.message ?? '').trim();
-  if (!message) throw new AppError(Code.VALIDATION_ERROR, t('notice.pmEmpty'));
-  if ([...message].length > 1000) throw new AppError(Code.VALIDATION_ERROR, t('notice.pmTooLong'));
-  const target = await db.prepare<{ uid: number }>('SELECT uid FROM bbs_user WHERE uid = ?').bind(toUid).first<{ uid: number }>();
-  if (!target) throw new AppError(Code.NOT_FOUND, t('common.userNotFound'));
-  const html = `<div class="comment-info">${t('notice.pmReceived')}</div><div class="single-comment">${escapeHtml(message).replace(/\n/g, '<br/>')}</div>`;
-  const nid = await noticeSend(db, { fromuid: uid, recvuid: toUid, type: NoticeType.PM, message: html });
-  if (!nid) throw new AppError(Code.SYSTEM_ERROR, t('common.serverError'));
-  return ok(c, t('notice.pmSent'), { data: { nid, uid: toUid } });
-}
-
 export function noticeRoutes(): Hono<ReadEnv> {
   const app = new Hono<ReadEnv>();
   app.get('/api/my/notices', listNotices);
   app.post('/api/my/notices/read-all', readAll);
   app.post('/api/my/notices/delete-batch', deleteBatch);
-  app.post('/api/my/notices/pm', sendPm);
+  app.post('/api/my/notices/pm', sendPmThread);
   app.post('/api/my/notices/:nid/read', readOne);
   app.delete('/api/my/notices/:nid', deleteOne);
 

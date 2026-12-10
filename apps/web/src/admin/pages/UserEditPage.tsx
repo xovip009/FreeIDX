@@ -28,13 +28,14 @@ import { Alert, Button, Card, ErrorState, Field, Input, LinkButton, PageTitle, S
 interface FormState {
   email: string;
   username: string;
+  nickname: string;
   gid: number;
   ok: number;
   password: string;
   password2: string;
 }
 
-const EMPTY: FormState = { email: '', username: '', gid: GroupId.LEVEL1, ok: 1, password: '', password2: '' };
+const EMPTY: FormState = { email: '', username: '', nickname: '', gid: GroupId.LEVEL1, ok: 1, password: '', password2: '' };
 
 export function UserEditPage() {
   const t = useAdminT();
@@ -55,18 +56,19 @@ export function UserEditPage() {
   const [origin, setOrigin] = useState<FormState>(EMPTY);
 
   useHydrateOnce(row, (r) => {
-    const next: FormState = { email: r.email ?? '', username: r.username, gid: Number(r.gid), ok: Number(r.ok ?? 1), password: '', password2: '' };
+    const next: FormState = { email: r.email ?? '', username: r.username, nickname: r.nickname ?? '', gid: Number(r.gid), ok: Number(r.ok ?? 1), password: '', password2: '' };
     setForm(next);
     setOrigin(next);
   });
 
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setForm((f) => ({ ...f, [k]: v }));
 
-  const patch = (): { email?: string; username?: string; gid?: number; ok?: number; password?: string } => {
-    const out: { email?: string; username?: string; gid?: number; ok?: number; password?: string } = {};
+  const patch = (): { email?: string; username?: string; nickname?: string; gid?: number; ok?: number; password?: string } => {
+    const out: { email?: string; username?: string; nickname?: string; gid?: number; ok?: number; password?: string } = {};
     const email = form.email.trim();
     if (email && email !== origin.email) out.email = email;
     if (form.username !== origin.username) out.username = form.username;
+    if (form.nickname !== origin.nickname) out.nickname = form.nickname;
     if (form.gid !== origin.gid) out.gid = form.gid;
     if (form.ok !== origin.ok) out.ok = form.ok;
     if (form.password) out.password = md5Hex(form.password);
@@ -76,7 +78,7 @@ export function UserEditPage() {
   const submit = useAdminAction(
     async () => {
       if (isNew) {
-        const d = await createUser({ email: form.email.trim(), username: form.username, password: md5Hex(form.password), gid: form.gid });
+        const d = await createUser({ email: form.email.trim(), username: form.username, nickname: form.nickname.trim(), password: md5Hex(form.password), gid: form.gid });
         navigate(`/admin/users/${d.uid}/edit`, { replace: true });
         return d;
       }
@@ -116,13 +118,16 @@ export function UserEditPage() {
       {!isNew && q.isPending && <Card>{t('loading', '加载中…')}</Card>}
       {!isNew && !q.isPending && !row && <Card>{t('user_not_found_id', '用户 {uid} 不存在。', { uid: routeUid })}</Card>}
 
-      <Card>
-        {!isNew && <h4 className="mb-0 text-[1.1rem] font-normal leading-[1.2]">{t('edit_user', '编辑用户')}</h4>}
+      {/* 标题走 Card 卡头（v2.6.10 吸顶）；新增态无标题则无卡头 */}
+      <Card title={!isNew ? t('edit_user', '编辑用户') : undefined}>
         <Field label={t('email', 'Email')} htmlFor="u-email" hint={isNew ? t('user_email_hint_new', '注册必填，需唯一') : t('user_email_hint_edit', '留空表示不修改，填写则覆盖为新邮箱')}>
           <Input id="u-email" type="email" value={form.email} onChange={(e) => set('email', e.target.value)} />
         </Field>
-        <Field label={t('username', '用户名')} htmlFor="u-username" hint={t('user_username_hint', '最长 16 个字符，不能含空格')}>
+        <Field label={t('username', '用户名')} htmlFor="u-username" hint={t('user_username_hint_unique', '注册时确定的全局唯一标识，普通用户不可修改；最长 16 个字符，不能含空格')}>
           <Input id="u-username" value={form.username} onChange={(e) => set('username', e.target.value)} />
+        </Field>
+        <Field label={t('nickname', '昵称')} htmlFor="u-nickname" hint={t('user_nickname_hint', '显示名，允许重复、可由用户自行修改；1–20 个字符，留空回落用户名')}>
+          <Input id="u-nickname" value={form.nickname} maxLength={20} onChange={(e) => set('nickname', e.target.value)} />
         </Field>
         <Field label={t('password', '密码')} htmlFor="u-password" hint={isNew ? t('user_password_hint_new', '至少 6 位；密码在本机加密后提交，不会明文传输') : t('user_password_hint_edit', '留空表示不修改；修改会让该用户所有登录会话失效')}>
           <Input id="u-password" type="password" value={form.password} onChange={(e) => set('password', e.target.value)} autoComplete="new-password" />

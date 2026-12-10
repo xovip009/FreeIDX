@@ -1,9 +1,9 @@
 name: Sync Upstream
 
 # 跟进上游 FreeIDX/FreeIDX：fork 本仓库即自带此 workflow，启用 Actions 后零配置生效。
-#  - 每日自动快进同步上游 main 与 tags；无更新则跳过（不空跑部署）。
-#  - 有更新时推送并触发 Deploy to Cloudflare（GITHUB_TOKEN 的 push 不会触发其他 workflow，
-#    故由本 workflow 显式 dispatch 部署）。
+#  - 每日自动快进同步上游 main 与 tags；本 workflow 只同步代码，不触发部署。
+#  - 生产发布统一由 deploy.yml 负责：推 main / 手动 workflow_dispatch，且需先过 CI 门禁。
+#    （GITHUB_TOKEN 的 push 不会触发其他 workflow，所以同步成功后请按发布流程手动触发部署。）
 #  - main 与上游分叉（直接改过本仓库 main）时红灯告警，提示改为网页 Sync fork 或本地解决冲突——
 #    同步链路任何异常都以红灯呈现，避免「静默停在旧版本」。
 #  - 上游为公开仓库，匿名拉取即可，不需要任何额外 secret/token。
@@ -17,8 +17,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # 推送同步结果到 main 与 tags
-  actions: write # 同步后触发部署 workflow
+  contents: write # 推送同步结果到 main 与 tags（不再需要 actions: write）
 
 concurrency:
   group: sync-upstream
@@ -57,14 +56,4 @@ jobs:
           git push origin main
           git push origin --tags
           echo "updated=true" >> "$GITHUB_OUTPUT"
-          echo "已同步到上游 $UPSTREAM，触发部署…"
-
-      - name: 触发部署
-        # 仅在有更新时触发；否则每天空跑一次部署（且 workflow_dispatch 默认跳过迁移）
-        if: steps.sync.outputs.updated == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        # GITHUB_TOKEN 的 push 不触发其他 workflow，故显式 dispatch；
-        # 必须显式 apply_migrations=true：workflow_dispatch 事件不满足 deploy.yml 里 `event_name == 'push'` 条件，
-        # 否则上游新增迁移会被跳过，出现「新代码 + 旧 schema」导致全站 500。
-        run: gh workflow run deploy.yml --ref main -f apply_migrations=true
+          echo "已同步到上游 $UPSTREAM；本 workflow 不触发部署，请按需手动运行 deploy.yml"

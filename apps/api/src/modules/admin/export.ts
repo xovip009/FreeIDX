@@ -27,10 +27,15 @@ type Ctx = Context<ReadEnv>;
 
 const SIZES = (v: number): number => Math.min(100, Math.max(1, v));
 
-/** CSV 字段转义：含 逗号/引号/换行 时加引号并转义内嵌引号 */
+/**
+ * CSV 字段转义：含 逗号/引号/换行 时加引号并转义内嵌引号。
+ * B1 防公式注入：首字符为 `= + - @ \t \r` 的用户可控值（username/nickname/subject 等）
+ * 前置单引号，使其被 Excel/WPS 当文本而非公式；前置后再走原有 CSV 转义。
+ */
 function csvCell(v: unknown): string {
   const s = v === null || v === undefined ? '' : String(v);
-  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
 /** 渲染行对象为 CSV（首行表头）；列顺序 = cols 入参顺序（与 SELECT 投影一致） */

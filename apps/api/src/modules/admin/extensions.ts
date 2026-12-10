@@ -12,7 +12,9 @@ import { ADMIN_CATALOG, extSchemaOf } from '../../core/extensions';
 import { loadExtensionsState } from '../../core/extensions/registry';
 import { hasSecretsKey, loadExtConfig, loadExtSecret, saveExtConfig, saveExtSecret, extSecretKey } from '../../core/ext-store';
 import type { ApiT } from '../../core/i18n';
-import { core, readJsonObject, type ReadEnv } from '../shared';
+import { adminUidOf, core, readJsonObject, type ReadEnv } from '../shared';
+import { changedKeys, redactConfig } from '../admincfg/core';
+import { aiTestProvider } from '../../extensions/ai';
 
 const nowSec = (): number => Math.floor(Date.now() / 1000);
 
@@ -144,12 +146,28 @@ export function adminExtensionsRoutes(): Hono<ReadEnv> {
     });
   });
 
+  /** AI 大模型「测试配置」：验证某供应商密钥 + 模型是否生效（不扣积分、不写审计、不走故障转移）。
+   *  adminGuard 已覆盖本路径（强制 gid=1）。返回 data.ok / data.message / data.model。 */
+  app.post('/api/admin/ai/test', async (c) => {
+    const { db, cache } = core(c);
+    const t = c.get('t');
+    const body = (await readJsonObject(c)) as Record<string, unknown>;
+    const provider = String(body.provider ?? '').trim();
+    if (!provider) throw new AppError(Code.VALIDATION_ERROR, t('admin.aiTestProviderRequired'));
+    const r = await aiTestProvider(db, cache, c.env, provider);
+    return ok(c, 'ok', { data: r });
+  });
+
   app.put('/api/admin/extensions/:id', async (c) => {
     const { db, cache } = core(c);
+    let auditAfter: Record<string, unknown> | null = null;
+    let auditAction = 'update';
     const t = c.get('t');
     const id = c.req.param('id');
     const mod = ADMIN_CATALOG.find((m) => m.manifest.id === id);
     if (!mod) throw new AppError(Code.NOT_FOUND, t('common.extNotFound'));
+    // D2 审计：读取变更前的配置快照（脱敏），写完后落审计行；审计失败不影响主写入
+    const beforeConfig = redactConfig(await loadExtConfig(cache, db, id));
     const body = await readJsonObject(c);
 
     /**
@@ -173,6 +191,8 @@ export function adminExtensionsRoutes(): Hono<ReadEnv> {
       const cfg = body.config;
       if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new AppError(Code.VALIDATION_ERROR, t('admin.configInvalid'));
       await saveExtConfig(db, cache, id, cfg as Record<string, unknown>);
+      auditAfter = { ...(auditAfter ?? {}), config: redactConfig(cfg as Record<string, unknown>) };
+      auditAction = 'config';
     }
 
     if (body.secret !== undefined) {
@@ -180,6 +200,8 @@ export function adminExtensionsRoutes(): Hono<ReadEnv> {
       if (!sec || typeof sec !== 'object' || Array.isArray(sec)) throw new AppError(Code.VALIDATION_ERROR, t('admin.secretInvalid'));
       await assertSecretsWritable();
       await saveExtSecret(db, id, sec as Record<string, unknown>, c.env);
+      auditAfter = { ...(auditAfter ?? {}), secret: redactConfig(sec as Record<string, unknown>) };
+      auditAction = auditAction === 'config' ? 'config+secret' : 'secret';
     }
 
     // 结构化表单用的增量合并：只改提交的键，值为 null 表示删除该键；未提交的键原样保留
@@ -193,6 +215,23 @@ export function adminExtensionsRoutes(): Hono<ReadEnv> {
         else merged[k] = v;
       }
       await saveExtSecret(db, id, merged, c.env);
+      auditAfter = { ...(auditAfter ?? {}), secret: redactConfig(merged) };
+      auditAction = auditAction === 'config' ? 'config+secret' : 'secret';
+    }
+
+    // 审计落库（fail-soft：审计表缺失不影响配置已保存的事实）
+    if (auditAfter) {
+      try {
+        const before = { config: beforeConfig };
+        const after = { ...before, ...auditAfter };
+        const keys = changedKeys(before, after);
+        await db.prepare('INSERT INTO bbs_config_audit (scope,target,uid,action,before,after,create_date) VALUES (?,?,?,?,?,?,?)')
+          .bind('ext', id, await adminUidOf(c), auditAction, JSON.stringify(before), JSON.stringify(after), nowSec())
+          .run();
+        void keys; // 差异键已体现在 before/after 快照中，保留计算以统一口径
+      } catch (err) {
+        console.warn('[audit] ext config write failed:', err);
+      }
     }
 
     return ok(c, t('common.saved'), { data: { id } });

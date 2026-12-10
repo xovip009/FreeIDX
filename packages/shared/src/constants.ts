@@ -50,10 +50,11 @@ export const RunLevel = {
   NORMAL: 5,
 } as const;
 
-/** 分页尺寸（§6.1：首页/版块 30，用户主题 20；消息列表 20） */
+/** 分页尺寸：首屏列表控制在 15 条以内，置顶最多 5 条，避免一页过长、页脚难达 */
 export const PageSize = {
-  THREAD_LIST: 30,
-  USER_THREAD_LIST: 20,
+  THREAD_LIST: 15,
+  USER_THREAD_LIST: 15,
+  TOP_LIST: 5,
   POST_PAGE: 10,
   NOTICE_LIST: 20,
 } as const;

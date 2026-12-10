@@ -11,16 +11,39 @@
  *  - 外域请求不拦截（帖子可能嵌外链图/视频，交给浏览器默认行为）。
  *
  * 版本：改动本文件须同步改 VERSION（activate 清旧缓存）；_headers 已对 /sw.js 设 no-cache。
+ *
+ * B4 缓存分桶：导航 HTML 与静态资源分桶管理，互不踩踏。
+ *  - 导航 HTML（network-first）用带版本的 `VERSION` 桶，随发版整体淘汰，
+ *    避免发版后旧 SPA 壳（引用已不存在的 hash chunk）长期滞留；
+ *  - 静态资源（SW stale-while-revalidate）用**固定名** `STATIC_CACHE` 桶跨版本保留：
+ *    发版前已打开的页面拉旧 hash chunk 时仍命中缓存，不因新 SW 安装被清掉；
+ *    非 hash 的字体/图标靠 SWR 后台回源刷新，固定桶也不会让它们永久陈旧。
+ *    桶内条目设上限（STATIC_MAX），超出淘汰最旧，防止跨版本无限增长。
+ *
+ * UI 自检守望：页面每 2s 通过 postMessage 送心跳（含最后步骤面包屑与构建指纹）。
+ * 本线程独立于页面主线程，即使页面被同步长任务占满仍能定时检查并向 /api/diag 上报。
  */
-const VERSION = 'freeidx-v1';
+const VERSION = 'freeidx-v2.9.58';
+const STATIC_CACHE = 'freeidx-static';
+const STATIC_MAX = 120;
 const SHELL = ['/', '/manifest.webmanifest'];
 const STATIC_PREFIX = ['/assets/', '/fonts/', '/emoicon/', '/avatars/', '/theme-light/'];
+
+/** 静态桶条目数封顶：从最旧开始淘汰，保留最近 STATIC_MAX 个资源 */
+function trimStaticCache(cache) {
+  cache.keys().then((keys) => {
+    if (keys.length <= STATIC_MAX) return;
+    Promise.all(keys.slice(0, keys.length - STATIC_MAX).map((k) => cache.delete(k))).catch(() => {});
+  }).catch(() => {});
+}
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
     caches
       .open(VERSION)
       .then((c) => c.addAll(SHELL).catch(() => {})) // addAll 任一失败回退：SHELL 都是存在资源，兜底防单点失败
+      // B4：预建静态桶，避免首屏 cache-first 首次遍历时与导航桶争用同名缓存
+      .then(() => caches.open(STATIC_CACHE))
       .then(() => self.skipWaiting()),
   );
 });
@@ -29,7 +52,8 @@ self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k))))
+      // B4：只淘汰「非当前版本、非固定静态桶」的缓存；静态桶跨版本保留给旧页面取 hash chunk
+      .then((keys) => Promise.all(keys.filter((k) => k !== VERSION && k !== STATIC_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });
@@ -58,20 +82,62 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // 静态资源：cache-first（未命中才回源并写入）
+  // 静态资源：stale-while-revalidate（B4）——命中缓存立即返回，后台顺带回源刷新桶。
+  // 带 hash 的资源内容不变，回源命中浏览器 HTTP 缓存几乎零成本；非 hash 的字体/图标则借后台刷新
+  // 在新版本首次访问时更新，且不会阻塞当帧渲染。
   if (STATIC_PREFIX.some((p) => url.pathname.startsWith(p))) {
     e.respondWith(
-      caches.match(req).then(
-        (hit) =>
-          hit ||
-          fetch(req).then((res) => {
+      caches.match(req).then((hit) => {
+        const revalidate = fetch(req)
+          .then((res) => {
             if (res.ok) {
               const copy = res.clone();
-              caches.open(VERSION).then((c) => c.put(req, copy)).catch(() => {});
+              caches.open(STATIC_CACHE)
+                .then((c) => c.put(req, copy).then(() => trimStaticCache(c)))
+                .catch(() => {});
             }
             return res;
-          }),
-      ),
+          })
+          .catch(() => undefined);
+        // 命中旧缓存：先返回，后台刷新；未命中：等回源结果（旧行为不变）
+        return hit || revalidate.then((res) => res || Response.error());
+      }),
     );
   }
 });
+
+/* ---------------- UI 自检心跳守望 ---------------- */
+const WD_TICK_MS = 4000;
+const WD_TIMEOUT_MS = 9000;
+const WD_FORGET_MS = 60000;
+const wdClients = new Map();
+
+self.addEventListener('message', (e) => {
+  const d = e.data;
+  if (!d || d.type !== 'WD_HEARTBEAT') return;
+  const id = (e.source && e.source.id) || 'unknown';
+  // 收到心跳即证明主线程活着，重置「已上报」标记；后台标签页只更新状态不参与判定
+  wdClients.set(id, { ...d, last: Date.now(), visible: d.visibility !== 'hidden', reported: false });
+});
+
+function wdTick() {
+  const now = Date.now();
+  for (const [id, s] of wdClients) {
+    if (now - s.last > WD_FORGET_MS) {
+      wdClients.delete(id);
+      continue;
+    }
+    if (!s.visible || s.reported || now - s.last <= WD_TIMEOUT_MS) continue;
+    s.reported = true;
+    const detail = JSON.stringify({ path: s.path, build: s.build, bc: s.bc, client: id });
+    fetch('/api/diag', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'X-CSRF-Token': String(s.csrf || '') },
+      body: JSON.stringify({ vid: s.vid, kind: 'ui_freeze', durationMs: now - s.last, detail }),
+      keepalive: true,
+      cache: 'no-store',
+    }).catch(() => {});
+  }
+}
+
+setInterval(wdTick, WD_TICK_MS);

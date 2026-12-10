@@ -12,10 +12,37 @@ import { AppError } from '../middleware/envelope';
 import { readAdminToken } from '../core/auth/admin';
 import type { ApiT } from '../core/i18n';
 
-export type ReadEnv = { Bindings: Env; Variables: { db: D1b; cache: Cache; runlevel: number; t: ApiT; lang?: string } };
+/**
+ * B3 后台角色作用域：all=true 全站（超管/全站角色）；否则仅 fids 列出的版块可见。
+ * isGidAdmin：仅 gid=1 真超管为 true——角色管理等高危操作只认此位，避免全站 ops 自我提权。
+ */
+export interface AdminScope {
+  all: boolean;
+  fids: number[];
+  isGidAdmin: boolean;
+}
+
+export type ReadEnv = { Bindings: Env; Variables: { db: D1b; cache: Cache; runlevel: number; t: ApiT; lang?: string; adminScope?: AdminScope } };
 
 export function core(c: Context<ReadEnv>): { db: D1b; cache: Cache } {
   return { db: c.get('db'), cache: c.get('cache') };
+}
+
+/**
+ * B3 版块作用域（workbench / 举报等后台读接口共用）。
+ * undefined = 全站不过滤；空数组 = 无任何版块可见。
+ */
+export function scopeFids(c: Context<ReadEnv>): number[] | undefined {
+  const scope = c.get('adminScope');
+  if (scope?.all) return undefined;
+  return scope?.fids ?? [];
+}
+
+/** 把版块列表拼成 SQL 条件（col 为带别名的列名），返回占位符所需参数。 */
+export function fidCond(fids: number[] | undefined, col = 'fid'): { sql: string; params: number[] } {
+  if (fids === undefined) return { sql: '', params: [] };
+  if (!fids.length) return { sql: ' AND 1 = 0', params: [] };
+  return { sql: ` AND ${col} IN (${fids.map(() => '?').join(',')})`, params: fids };
 }
 
 /** 操作者 uid：admin_at token payload（adminGuard 已校验有效），用于 modlog/审计归属 */

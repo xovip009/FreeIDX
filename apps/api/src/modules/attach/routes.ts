@@ -10,11 +10,13 @@
  * 待关联态用真状态列 attach.status（§9.3），GC 归 T3-8。
  */
 import { Hono, type Context } from 'hono';
-import { Code } from '@freeidx/shared';
+import { Code, perksOf } from '@freeidx/shared';
 import { AppError, ok } from '../../middleware/envelope';
 import type { D1b, Stmt } from '../../core/db';
 import type { Cache } from '../../core/cache';
-import { loadForumlist, loadGrouplist, loadViewer, makeAccessCtx, loadSetting } from '../../core/loaders';
+import { loadForumlist, loadGrouplist, loadViewer, makeAccessCtx, loadSetting, reqIp } from '../../core/loaders';
+import { ipToLong } from '../../core/auth/session';
+import { writeRateAllow } from '../../core/rate-limit';
 import { forumAccessMod, forumAccessUser } from '../../core/access';
 import { chargePoints, creditDeltaStmts, loadCreditsRules, upgradeGroupByCredits } from '../../core/points';
 import { getExtensions } from '../../core/extensions';
@@ -23,14 +25,21 @@ import type { ApiT } from '../../core/i18n';
 import {
   ATTACH_MAX_BYTES,
   ATTACH_THUMB_MAX_BYTES,
+  ATTACH_WIDE_MAX_BYTES,
+  DEFAULT_USER_QUOTA_BYTES,
   attachKey,
   attachObjectKeys,
   fileExt,
   filesBucket,
+  imageExtMatches,
+  isHotlinkBlocked,
   isWebp,
+  looksLikeHtml,
   mimeFor,
+  sniffImageExt,
   storageExt,
   thumbKey,
+  wideKey,
   tmpKey,
   ymDir,
   attachType,
@@ -84,11 +93,17 @@ async function createAttachment(c: Ctx): Promise<Response> {
   const t = c.get('t');
   const core = { db: c.get('db'), cache: c.get('cache') };
   const v = await requireUpload(core, c);
+  // D2 上传频控：uid + IP 双闸，复用发帖频控的原子 D1 计数（管理员仍有独立额度，避免误伤运维）
+  if (!(await writeRateAllow(core.db, 'attach', v.uid, ipToLong(reqIp(c))))) {
+    throw new AppError(Code.RATE_LIMITED, t('write.tooFast'));
+  }
 
   let name = '';
   let bytes: Uint8Array | null = null;
   /** 列表缩略图（可选，客户端 canvas 生成）：缺失/非法一律忽略，绝不阻断上传 */
   let thumbBytes: Uint8Array | null = null;
+  /** B1 中等尺寸 800px（可选，客户端 canvas 生成）：正文 srcset 用，缺失回退原图/缩略图 */
+  let wideBytes: Uint8Array | null = null;
   let isimage = 0;
   let width = 0;
   let height = 0;
@@ -105,6 +120,10 @@ async function createAttachment(c: Ctx): Promise<Response> {
     const thumb = fd.get('thumb') as unknown as { arrayBuffer?: () => Promise<ArrayBuffer> } | null;
     if (thumb && typeof thumb.arrayBuffer === 'function') {
       thumbBytes = new Uint8Array(await thumb.arrayBuffer());
+    }
+    const wide = fd.get('wide') as unknown as { arrayBuffer?: () => Promise<ArrayBuffer> } | null;
+    if (wide && typeof wide.arrayBuffer === 'function') {
+      wideBytes = new Uint8Array(await wide.arrayBuffer());
     }
     isimage = Number(fd.get('is_image') ?? 0);
     width = Number(fd.get('width') ?? 0);
@@ -128,28 +147,89 @@ async function createAttachment(c: Ctx): Promise<Response> {
 
   if (!name) throw new AppError(Code.VALIDATION_ERROR, t('attach.nameRequired'));
   if (!bytes || bytes.length === 0) throw new AppError(Code.VALIDATION_ERROR, t('common.fileContentEmpty'));
-  if (bytes.length > ATTACH_MAX_BYTES) {
+  /* A1 等级权益：按经验等级放宽单附件上限（纯函数分档，服务端硬上限 20MB 不再突破）。
+   * credits 查询失败/无行按 LV1 兜底，绝不因权益计算阻断上传。 */
+  let attachMax = Math.min(ATTACH_MAX_BYTES, perksOf(0).attachMaxBytes);
+  try {
+    const row = await core.db.prepare<{ credits: number }>('SELECT credits FROM bbs_user WHERE uid = ?').bind(v.uid).first<{ credits: number }>();
+    attachMax = Math.min(ATTACH_MAX_BYTES, perksOf(row?.credits).attachMaxBytes);
+  } catch {
+    /* 兜底已设为 LV1，查询异常不阻断上传 */
+  }
+  if (bytes.length > attachMax) {
     throw new AppError(Code.FORM_FILE_TOO_LARGE, t('attach.tooLarge'), { size: bytes.length });
   }
 
   const ext = fileExt(name, 7);
+  // A1 魔数校验：图片扩展/标记必须内容确为同类型图片；任何 HTML 特征一律拒收。
+  // 名单外扩展（stored 会加 `_` 前缀）本就不按图片呈现，只挡 HTML 伪装。
+  const imageExts = new Set(['gif', 'jpg', 'jpeg', 'png', 'bmp', 'webp']);
+  if (looksLikeHtml(bytes)) {
+    throw new AppError(Code.FORM_FILE_TYPE_NOT_ALLOWED, t('attach.badContent'));
+  }
+  if (imageExts.has(ext) || Number(isimage) > 0) {
+    if (imageExts.has(ext)) {
+      const real = sniffImageExt(bytes);
+      if (!real || !imageExtMatches(ext, real)) {
+        throw new AppError(Code.FORM_FILE_TYPE_NOT_ALLOWED, t('attach.magicMismatch'));
+      }
+    } else if (!sniffImageExt(bytes)) {
+      // 客户端标 is_image 但内容是别的：按不诚实内容拒收，避免预览误按图片 MIME 回显
+      throw new AppError(Code.FORM_FILE_TYPE_NOT_ALLOWED, t('attach.magicMismatch'));
+    }
+  }
   const filetype = attachType(ext);
   const stored = storageExt(ext); // 名单外前缀 `_` 防执行
-  const key = tmpKey(v.uid, stored);
-  // 暂存桶内容统一按二进制写（预览/下载侧决定呈现），避免 tmp 对象被内容嗅探执行
-  await filesBucket(c.env).put(key, bytes, { httpMetadata: { contentType: 'application/octet-stream' } });
 
+  /* D2 单用户存储配额（B5 TOCTOU 修复）：
+   * 管理员（gid=1）免配额；站长可在 kv `upload_quota_bytes` 覆盖（0/负数=不限）。
+   * 不再「先 SUM 判定再写 R2」——那两拍之间并发上传会一起通过判定并突破硬配额、留下孤儿对象。
+   * 改为一条带 SQL 守卫的原子占位 INSERT：SUM 在语句内、插入前求值，超限直接 RETURNING 空集，
+   * 此时绝不写 R2。占位行 status=3（上传中）同样计入 SUM（含所有 status），与 B1 的 status=2
+   * （关联中）语义独立；上传成功转 status=0（待关联），失败删占位行。 */
+  const key = tmpKey(v.uid, stored);
   const created = now();
-  // 付费附件价格（T5-2，§15.1）：credits 已在上方归一为非负整数（0=免费）
-  const row = await core.db
+  let quota = 0;
+  if (v.gid !== 1) {
+    const quotaRow = await core.db
+      .prepare<{ v: string }>('SELECT v FROM bbs_kv WHERE k = ?')
+      .bind('upload_quota_bytes')
+      .first<{ v: string }>();
+    const configured = Number(quotaRow?.v);
+    quota = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_USER_QUOTA_BYTES;
+  }
+  const guarded = v.gid !== 1;
+  const reserve = await core.db
     .prepare<{ aid: number }>(
       `INSERT INTO bbs_attach (tid,pid,uid,filesize,width,height,filename,orgfilename,filetype,create_date,downloads,isimage,status,credits)
-       VALUES (0,0,?,?,?,?,?,?,?,?,0,?,0,?) RETURNING aid`,
+       SELECT 0,0,?,?,?,?,?,?,?,?,0,?,3,?${guarded ? ' WHERE (SELECT COALESCE(SUM(filesize),0) FROM bbs_attach WHERE uid = ?) + ? <= ?' : ''} RETURNING aid`,
     )
-    .bind(v.uid, bytes.length, width, height, key, name, filetype, created, isimage, creditsPrice)
+    .bind(
+      v.uid, bytes.length, width, height, key, name, filetype, created, isimage, creditsPrice,
+      ...(guarded ? [v.uid, bytes.length, quota] : []),
+    )
     .first<{ aid: number }>();
-  const aid = Number(row?.aid ?? 0);
-  if (!aid) throw new AppError(Code.SYSTEM_ERROR, t('attach.writeFailed'));
+  const aid = Number(reserve?.aid ?? 0);
+  if (!aid) {
+    // 只有非管理员的配额守卫会返回空；管理组恒能插入，不该走到这里。
+    if (guarded) throw new AppError(Code.FORM_FILE_TOO_LARGE, t('attach.quotaExceeded'));
+    throw new AppError(Code.SYSTEM_ERROR, t('attach.writeFailed'));
+  }
+
+  // 暂存桶内容统一按二进制写（预览/下载侧决定呈现），避免 tmp 对象被内容嗅探执行。
+  // R2 写失败：删占位行释放配额，绝不留占额孤儿。
+  try {
+    await filesBucket(c.env).put(key, bytes, { httpMetadata: { contentType: 'application/octet-stream' } });
+  } catch (e) {
+    await core.db
+      .prepare('DELETE FROM bbs_attach WHERE aid = ? AND status = 3')
+      .bind(aid)
+      .run()
+      .catch(() => undefined);
+    throw e;
+  }
+  // 转正：仅本占位行（status=3）生效；守卫同时防止并发把同一行重复转正。
+  await core.db.prepare('UPDATE bbs_attach SET status = 0 WHERE aid = ? AND status = 3').bind(aid).run();
 
   /* 缩略图落盘（仅图片）：体积/魔数任一不符就丢弃——它是纯优化，失败了预览自动回退原图。
      key 用 aid 而非派生自 filename，故无需在 associateAttachments 里跟着移动。 */
@@ -158,6 +238,14 @@ async function createAttachment(c: Ctx): Promise<Response> {
       await filesBucket(c.env).put(thumbKey(aid), thumbBytes, { httpMetadata: { contentType: 'image/webp' } });
     } catch {
       /* 忽略：无缩略图时前置回退原图 */
+    }
+  }
+  /* B1 中尺寸落盘（仅图片）：魔数/体积任一不符就丢弃，纯优化不阻断上传。 */
+  if (wideBytes && isimage > 0 && wideBytes.length <= ATTACH_WIDE_MAX_BYTES && isWebp(wideBytes)) {
+    try {
+      await filesBucket(c.env).put(wideKey(aid), wideBytes, { httpMetadata: { contentType: 'image/webp' } });
+    } catch {
+      /* 忽略：无中尺寸时 srcset 回退 */
     }
   }
 
@@ -203,11 +291,15 @@ async function deleteAttachment(c: Ctx): Promise<Response> {
     }
   }
 
+  /* C1：先删存储、后删库行。修复前是反的——R2 失败后 D1 行已消失，对象还在且
+   * 没有任何行能触发清理，直链仍可下载、删除未生效且无法补偿。现在 R2 删除失败
+   * 直接抛错、D1 行保留，用户重试即可（R2 删除幂等）；D1 失败则对象已删、行还在，
+   * 重试同样自愈。两个方向都不再产生「删不掉的孤儿对象」。 */
+  // 原件 + 缩略图一次批删（R2 批量删除按 1 个子请求计）；缩略图缺失不算失败
+  await filesBucket(c.env).delete(attachObjectKeys(aid, a.filename));
   await core.db.batch([
     core.db.prepare('DELETE FROM bbs_attach WHERE aid = ?').bind(aid) as unknown as Stmt,
   ]);
-  // 原件 + 缩略图一次批删（R2 批量删除按 1 个子请求计）；缩略图缺失不算失败
-  await filesBucket(c.env).delete(attachObjectKeys(aid, a.filename));
   return ok(c, t('common.deleted'), { data: { aid } });
 }
 
@@ -338,9 +430,12 @@ async function previewAttachment(c: Ctx): Promise<Response> {
   /* `?t=1` = 列表缩略图：命中返回 400px WebP，缺失自动回退原图（存量附件零影响）。
      权限判定在上方已全部走完——读哪个对象都不改变可见性，故复用同一套闸门。 */
   const thumb = c.req.query('t') === '1' ? await bucketBytes(c, thumbKey(aid)) : null;
-  const data = thumb ?? (await bucketBytes(c, a.filename));
+  /* B1 `?w=800` = 中尺寸 WebP，缺失回退原图（存量附件零影响）。与缩略图共用权限闸门。 */
+  const wide = !thumb && c.req.query('w') === '800' ? await bucketBytes(c, wideKey(aid)) : null;
+  const derived = thumb ?? wide;
+  const data = derived ?? (await bucketBytes(c, a.filename));
   if (!data) throw new AppError(Code.NOT_FOUND, t('attach.fileNotFound'));
-  const ct = thumb
+  const ct = derived
     ? 'image/webp'
     : Number(a.isimage) > 0
       ? mimeFor(fileExt(a.filename))
@@ -348,12 +443,40 @@ async function previewAttachment(c: Ctx): Promise<Response> {
   return new Response(data, {
     headers: {
       'content-type': ct,
-      // 缩略图是转码后的 WebP，沿用原文件名会让「另存为」得到名不副实的扩展名
-      'content-disposition': disposition('inline', thumb ? `aid-${aid}.webp` : a.orgfilename || `aid-${aid}`),
+      // 转码后的 WebP，沿用原文件名会让「另存为」得到名不副实的扩展名
+      'content-disposition': disposition('inline', derived ? `aid-${aid}.webp` : a.orgfilename || `aid-${aid}`),
       // 受限期件的响应不得进公共缓存（否则未购者可经边缘/浏览器缓存取到）
       'cache-control': Number(a.status) === 1 && !gated ? 'public, max-age=86400' : 'private, no-store',
     },
   });
+}
+
+/**
+ * 下载是 GET，全局 CSRF 中间件只校验非 GET；而任何附件的下载都有写副作用
+ * （down_* 扣分 + downloads+1）。因此跨站守卫必须对所有下载统一执行，
+ * 不能只在 attach.credits>0（付费附件）分支里做。
+ * sec-fetch-site 存在时按 Fetch Metadata 判定；缺失时用 Origin / Referer 兜底；
+ * 三者都没有视为直链/API 客户端放行，不误伤站内正常下载。
+ */
+function isCrossSiteDownload(c: Ctx): boolean {
+  const site = c.req.header('sec-fetch-site');
+  if (site) return site !== 'same-origin' && site !== 'none';
+  const origin = c.req.header('origin');
+  if (origin) return !sameSiteOrigin(origin, c.env.SITE_URL);
+  const referer = c.req.header('referer');
+  if (referer) return !sameSiteOrigin(referer, c.env.SITE_URL);
+  return false;
+}
+
+function sameSiteOrigin(value: string, siteUrl: string | undefined): boolean {
+  try {
+    const from = new URL(value);
+    const site = new URL(siteUrl ?? '');
+    return from.protocol === site.protocol && from.host === site.host;
+  } catch {
+    // 无法解析的 Origin/Referer 按跨站处理（fail-closed）
+    return false;
+  }
 }
 
 /** GET /api/attachments/:aid/download */
@@ -374,16 +497,12 @@ async function downloadAttachment(c: Ctx): Promise<Response> {
   const data = await bucketBytes(c, a.filename);
   if (!data) throw new AppError(Code.NOT_FOUND, t('attach.fileNotFound'));
 
+  // A7：先做跨站守卫（对所有有写副作用的下载生效），再进入任何扣费/计数分支。
+  if (isCrossSiteDownload(c)) throw new AppError(Code.NO_PERMISSION, t('attach.downloadDenied'));
+
   // 付费墙（T5-2，§15.1）：attach.credits>0 需先扣积分入账；上传者/管理员/（可配）版主/VIP 免扣，已购用户放行。
   // downloads 计数与放行严格一致：扣减失败（积分不足）→ 拒服、计数不增。
   const price = Number(a.credits ?? 0);
-  if (price > 0) {
-    // 下载是 GET（CSRF 不覆盖）：拒绝跨站顶层导航，防止外站链接诱导受害者付费下载扣分。
-    const site = c.req.header('sec-fetch-site');
-    if (site && site !== 'same-origin' && site !== 'none') {
-      throw new AppError(Code.NO_PERMISSION, t('attach.downloadDenied'));
-    }
-  }
   if (price > 0 && !exempt) {
     const res = await chargePoints(core, {
       uid: v.uid,
@@ -469,6 +588,11 @@ async function downloadAttachment(c: Ctx): Promise<Response> {
  * 必须走 /api/attachments/:aid/{preview,download}，故不作为公共前缀放行。
  */
 async function filesProxy(c: Ctx): Promise<Response> {
+  // B2 防盗链：跨站 Referer 直接拒（无 Referer 的直访/爬虫放行）。
+  // edge 缓存层也做同一判定，避免缓存命中绕过本检查。
+  if (isHotlinkBlocked(c.req.url, c.req.header('referer'), c.env.SITE_URL)) {
+    return c.text('Forbidden', 403, { 'content-type': 'text/plain; charset=utf-8' });
+  }
   const rel = c.req.path.replace(/^\/files\//, '');
   if (!rel || rel.includes('..') || !/^(avatar|forum|site)\//.test(rel)) {
     return c.text('Not Found', 404, { 'content-type': 'text/plain; charset=utf-8' });
@@ -501,51 +625,139 @@ interface AssocArgs {
  * 关联待上传附件到帖子（§9.3 无 message 串替换）：
  * 仅处理【本 uid + status=0 + 命中 aid】的行；tmp→attach/YYYYmm 移动、status=1、images/files 计数回写（首帖并回写 thread）。
  * R2 I/O 不计 CPU；无匹配则整体跳过（零额外查询）。
+ *
+ * B1 并发防重：先用一条原子 UPDATE 把命中的 status=0 行抢到「关联中」中间态 status=2，
+ * 并以 (tid,pid) 作为本次关联的独占标记；仅对本次抢到的行做 R2 移动与计数累加。
+ * 并发的第二次关联抢不到行（changes=0 / 回读为空）直接返回——不会重复 put、计数翻倍或串帖。
+ * status=2 刻意避开 cron 只回收 status=0 的 GC，也不被 maintenance 当正式附件；
+ * 异常路径显式把占位态归还 status=0 并把已移动对象搬回 tmp（计数不推进）。
  */
 export async function associateAttachments(a: AssocArgs): Promise<void> {
   const aids = a.aids.filter((x) => Number.isFinite(x) && x > 0);
   if (!aids.length) return;
   const placeholders = aids.map(() => '?').join(',');
+
+  // 原子占位：WHERE status=0 保证同一行只能被一个关联请求抢到；tid/pid 写真作为本次独占标记。
+  const claim = await a.db
+    .prepare(`UPDATE bbs_attach SET status = 2, tid = ?, pid = ? WHERE uid = ? AND status = 0 AND aid IN (${placeholders})`)
+    .bind(a.tid, a.pid, a.uid, ...aids)
+    .run();
+  const claimChanges = Number((claim as { meta?: { changes?: number } } | undefined)?.meta?.changes ?? -1);
+  // changes=0 明确表示没抢到（驱动提供了计数）；-1 表示驱动未给计数（测试替身）→ 以回读占位行判定。
+  if (claimChanges === 0) return;
+
   const rows = await a.db
     .prepare<{ aid: number; filename: string; isimage: number }>(
-      `SELECT aid,filename,isimage FROM bbs_attach WHERE uid = ? AND status = 0 AND aid IN (${placeholders})`,
+      `SELECT aid,filename,isimage FROM bbs_attach WHERE uid = ? AND status = 2 AND tid = ? AND pid = ? AND aid IN (${placeholders})`,
     )
-    .bind(a.uid, ...aids)
+    .bind(a.uid, a.tid, a.pid, ...aids)
     .all();
-  if (!rows.results.length) return;
+
+  // 占位行归还 GC（status=0 + 清 tid/pid），供「回读为空」与「异常回滚」共用。
+  // 带 tid/pid 守卫：同 uid 并发关联不同帖子时，绝不误放其他请求占住的行。
+  const release = (ids: number[]): Stmt | null => {
+    if (!ids.length) return null;
+    const ph = ids.map(() => '?').join(',');
+    return a.db
+      .prepare(`UPDATE bbs_attach SET status = 0, tid = 0, pid = 0 WHERE uid = ? AND status = 2 AND tid = ? AND pid = ? AND aid IN (${ph})`)
+      .bind(a.uid, a.tid, a.pid, ...ids) as unknown as Stmt;
+  };
+  if (!rows.results.length) {
+    const s = release(aids);
+    if (s) await a.db.batch([s]);
+    return;
+  }
 
   const bucket = filesBucket(a.env);
   const ym = ymDir(now());
-  const stmts: Stmt[] = [];
-  let images = 0;
-  let files = 0;
-  for (const r of rows.results) {
-    const oldKey = String(r.filename);
-    const stored = fileExt(oldKey); // 含 `_ext` 名单外形态一并保留
-    const newKey = attachKey(ym, stored);
-    const obj = await bucket.get(oldKey);
-    if (!obj || obj.body == null) {
-      // R2 对象缺失（GC 提前回收/写入延迟/抖动）：不能把 newKey 写成 status=1 的正式行，
-      // 否则该附件永久 404 且再无回收/修复路径。保留 status=0 交由 GC 处理，也不计 images/files。
-      continue;
+  const moved: { aid: number; oldKey: string; newKey: string; body: ArrayBufferView; isimage: number }[] = [];
+  const missing: number[] = [];
+  /* C2 双写对账：R2 与 D1 无法跨系统事务，故任何时刻至少有一个 key 可达。
+   * 阶段①只 put 新 key（旧 key 保留），阶段② D1 批量转正，阶段③提交成功后才删旧 key。
+   * 任一阶段失败时旧 key 都在，重试即可自愈，绝不再出现「库里是新 key、对象却被删」的永久 404。 */
+  try {
+    for (const r of rows.results) {
+      const oldKey = String(r.filename);
+      const stored = fileExt(oldKey); // 含 `_ext` 名单外形态一并保留
+      const newKey = attachKey(ym, stored);
+      const obj = await bucket.get(oldKey);
+      if (!obj || obj.body == null) {
+        // R2 对象缺失（GC 提前回收/写入延迟/抖动）：归还 status=0 交由 GC 处理，
+        // 绝不写成 status=1 永久 404，也不计 images/files。
+        missing.push(Number(r.aid));
+        continue;
+      }
+      const body = obj.body as ArrayBufferView;
+      await bucket.put(newKey, body, { httpMetadata: { contentType: 'application/octet-stream' } });
+      // 刻意不删 oldKey：D1 尚未提交，此刻删旧 key 会制造不可恢复的 404
+      moved.push({ aid: Number(r.aid), oldKey, newKey, body, isimage: Number(r.isimage) });
     }
-    await bucket.put(newKey, obj.body as ArrayBufferView, { httpMetadata: { contentType: 'application/octet-stream' } });
-    await bucket.delete(oldKey);
-    if (Number(r.isimage) > 0) images++;
-    else files++;
+  } catch (e) {
+    // R2 中途失败：清掉已 put 的新对象（best-effort），占位态归还 GC。旧 key 从未删，无需搬回。
+    await Promise.all(moved.map((m) => bucket.delete(m.newKey).catch(() => undefined)));
+    // 只归还本次真正读到的占位行，避免影响同 uid 并发的其他关联请求
+    const s = release(rows.results.map((r) => Number(r.aid)));
+    if (s) await a.db.batch([s]).catch(() => undefined);
+    throw e;
+  }
+
+  const stmts: Stmt[] = [];
+  for (const m of moved) {
+    // 转正带占位态守卫：仅本次抢到且仍为 status=2 的行才落正式态，避免并发删除/覆盖。
     stmts.push(
       a.db
-        .prepare('UPDATE bbs_attach SET tid = ?, pid = ?, filename = ?, status = 1 WHERE aid = ?')
-        .bind(a.tid, a.pid, newKey, Number(r.aid)) as unknown as Stmt,
+        .prepare('UPDATE bbs_attach SET filename = ?, status = 1 WHERE aid = ? AND uid = ? AND status = 2 AND tid = ? AND pid = ?')
+        .bind(m.newKey, m.aid, a.uid, a.tid, a.pid) as unknown as Stmt,
     );
   }
-  // 计数用「累加本批」而非「覆盖」：本批仅取 status=0 待关联件，每个 aid 一生只被计一次，
+  const missingStmt = release(missing);
+  if (missingStmt) stmts.push(missingStmt);
+  // 计数用「累加本批」而非「覆盖」：本批仅取本次成功转正的行，每个 aid 一生只被计一次，
   // 编辑帖时保留历史已关联件计数（不做按 pid 全量重算）。
+  let images = 0;
+  let files = 0;
+  for (const m of moved) {
+    if (m.isimage > 0) images++;
+    else files++;
+  }
   stmts.push(a.db.prepare('UPDATE bbs_post SET images = images + ?, files = files + ? WHERE pid = ?').bind(images, files, a.pid) as unknown as Stmt);
   if (a.isfirst) {
     stmts.push(a.db.prepare('UPDATE bbs_thread SET images = images + ?, files = files + ? WHERE tid = ?').bind(images, files, a.tid) as unknown as Stmt);
   }
-  await a.db.batch(stmts);
+  let results: D1Result[];
+  try {
+    results = await a.db.batch(stmts);
+  } catch (e) {
+    // D1 提交失败：新对象已 put 但库里仍是 status=2（无 key 指向它）。清掉新对象归还占位，
+    // 旧 key 始终没删 → 重试重新走完整流程即可，不留 404。
+    await Promise.all(moved.map((m) => bucket.delete(m.newKey).catch(() => undefined)));
+    const s = release(rows.results.map((r) => Number(r.aid)));
+    if (s) await a.db.batch([s]).catch(() => undefined);
+    throw e;
+  }
+  // 计数严格对齐「实际成功行数」：极少数情况下转正 UPDATE 因并发删除 changes=0，
+  // 本批已按 moved 预加的计数要冲回，避免虚高。驱动未给 changes 时按成功处理（?? 1）。
+  let backImages = 0;
+  let backFiles = 0;
+  for (let i = 0; i < moved.length; i++) {
+    if (Number((results[i] as { meta?: { changes?: number } } | undefined)?.meta?.changes ?? 1) === 0) {
+      if (moved[i]!.isimage > 0) backImages++;
+      else backFiles++;
+    }
+  }
+  if (backImages || backFiles) {
+    const fix: Stmt[] = [
+      a.db.prepare('UPDATE bbs_post SET images = images - ?, files = files - ? WHERE pid = ?').bind(backImages, backFiles, a.pid) as unknown as Stmt,
+    ];
+    if (a.isfirst) {
+      fix.push(a.db.prepare('UPDATE bbs_thread SET images = images - ?, files = files - ? WHERE tid = ?').bind(backImages, backFiles, a.tid) as unknown as Stmt);
+    }
+    await a.db.batch(fix);
+  }
+  /* 阶段③：D1 已提交（库里 filename 指向新 key），此刻才可删旧 key。
+   * 删除失败只留下 tmp 孤儿对象（GC 会回收 tmp/ 下的残留），不影响用户可见附件；
+   * 这正是与修复前的关键差别——失败方向从「用户 404」变成「可后台回收的存储残留」。 */
+  await Promise.all(moved.map((m) => bucket.delete(m.oldKey).catch(() => undefined)));
 }
 
 export function attachRoutes(): Hono<ReadEnv> {

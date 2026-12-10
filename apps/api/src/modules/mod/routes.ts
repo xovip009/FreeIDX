@@ -135,6 +135,11 @@ export function modRoutes(): Hono<ReadEnv> {
     if (action === 'top' && ![0, 1, 2, 3].includes(value)) {
       throw new AppError(Code.VALIDATION_ERROR, t('common.paramError'));
     }
+    // 精华值域与 top 同口径：只 clamp 会把 999/-1/小数静默改写成合法值，
+    // 既掩盖误传参数，又让结算差额按被改写后的级别计算（与操作者意图不符）。
+    if (action === 'digest' && ![0, 1, 2, 3].includes(value)) {
+      throw new AppError(Code.VALIDATION_ERROR, t('common.paramError'));
+    }
     const perm: 'allowtop' | 'allowdelete' | 'allowmove' =
       action === 'delete' ? 'allowdelete' : action === 'move' ? 'allowmove' : 'allowtop';
 
@@ -150,21 +155,33 @@ export function modRoutes(): Hono<ReadEnv> {
     const seoTids: number[] = [];
     /** 精华差额结算与真删积分回扣 */
     const digestSettlements: { uid: number; tid: number; before: number; after: number }[] = [];
+    /** A5：每个精华 CAS 在 stmts 中的位置 + 对应结算/回执行位置（changes=0 时整条放弃） */
+    const digestChecks: { stmtIdx: number; settlementIdx: number; execIdx: number }[] = [];
     const revokeEntries: RevokeEntry[] = [];
     const groupChanges: { uid: number; oldGid: number; newGid: number }[] = [];
 
     let touchedForumlist = false;
     const ts = now();
 
-    // move 目标版块存在性校验
+    // move 目标版块存在性 + 版务权限校验：
+    // 原 fid 的 allowmove 只授权「从哪移」，目标版块必须同样有 allowmove，否则可把主题塞进无权限版块
     const newFid = value;
-    if (action === 'move' && !(forumlist as Record<number, ForumRow>)[newFid]) {
-      throw new AppError(Code.NOT_FOUND, t('common.forumNotFound'));
+    if (action === 'move') {
+      if (!(forumlist as Record<number, ForumRow>)[newFid]) {
+        throw new AppError(Code.NOT_FOUND, t('common.forumNotFound'));
+      }
+      if (!forumAccessMod(ctx, newFid, 'allowmove')) {
+        throw new AppError(Code.NO_PERMISSION, t('common.permDenied'));
+      }
     }
 
+    // A5 纵深防线：前台版务页传 expectFid（当前所在版块），跨页/跨版块残留的选中 tid 即使前端
+    // 状态出错也不会被处理；全局后台（ThreadAdminPage）不传该字段，行为不变。
+    const expectFid = Number(b.expectFid ?? 0);
     for (const thread of threads.results) {
       const tid = Number(thread.tid);
       const fid = Number(thread.fid);
+      if (expectFid > 0 && fid !== expectFid) continue;
       if (!forumAccessMod(ctx, fid, perm)) continue;
 
       if (action === 'top') {
@@ -195,19 +212,26 @@ export function modRoutes(): Hono<ReadEnv> {
         notices.push({ recvuid: Number(thread.uid), message: noticeModHtml({ action: 'top0', tid, subject: String(thread.subject) }, t) });
       } else if (action === 'close') {
         const closed = value ? 1 : 0;
+        // 与 top/untop 同口径：值未变即跳过整条操作链（写库 + modlog + executed + mod:executed），
+        // 否则重复点击「关闭」会凭空留下版务记录并触发事件总线。
+        if (closed === Number(thread.closed)) continue;
         stmts.push(db.prepare('UPDATE bbs_thread SET closed = ? WHERE tid = ?').bind(closed, tid) as unknown as Stmt);
 
         modlogs.push(logRow(v.uid, thread, 'close', ts));
         executed.push({ tid, action: 'close' });
-        /* 值与现值不同才发通知 */
-        if (closed !== Number(thread.closed)) {
-          notices.push({ recvuid: Number(thread.uid), message: noticeModHtml({ action: closed ? 'close1' : 'close0', tid, subject: String(thread.subject) }, t) });
-        }
+        notices.push({ recvuid: Number(thread.uid), message: noticeModHtml({ action: closed ? 'close1' : 'close0', tid, subject: String(thread.subject) }, t) });
       } else if (action === 'digest') {
+        // 值域已在入口校验，clamp 仅作二次防御（正常路径不会改变合法值）
         const digest = Math.max(0, Math.min(3, value));
-        stmts.push(db.prepare('UPDATE bbs_thread SET digest = ? WHERE tid = ?').bind(digest, tid) as unknown as Stmt);
+        const before = Number(thread.digest);
+        /* A5：把 before 作为 CAS 条件。两个并发请求基于同一 before 设不同级别时，
+         * 只有先落库的那条 UPDATE changes=1；另一条 changes=0，整条操作（差额发放/记录）放弃。 */
+        stmts.push(
+          db.prepare('UPDATE bbs_thread SET digest = ? WHERE tid = ? AND digest = ?').bind(digest, tid, before) as unknown as Stmt,
+        );
+        digestChecks.push({ stmtIdx: stmts.length - 1, settlementIdx: digestSettlements.length, execIdx: executed.length });
         // 精华差额结算登记（新级别奖励 − 旧级别奖励，三币种各补差额），待主批次落库后统一结算
-        digestSettlements.push({ uid: Number(thread.uid), tid, before: Number(thread.digest), after: digest });
+        digestSettlements.push({ uid: Number(thread.uid), tid, before, after: digest });
 
         modlogs.push(logRow(v.uid, thread, 'digest', ts));
         executed.push({ tid, action: 'digest' });
@@ -281,13 +305,33 @@ export function modRoutes(): Hono<ReadEnv> {
           .bind(m.uid, m.tid, m.pid, m.subject, m.comment, m.create_date, m.action) as unknown as Stmt,
       );
     }
-    await db.batch(stmts);
+    const results = await db.batch(stmts);
+
+    /* A5：CAS 未命中的精华条目整条放弃——不结算差额、不计入 executed、不发事件。
+     * 幂等键由 settleDigestChanges 以「CAS 成功后的实际 before/after」生成。 */
+    const failedSettlements = new Set<number>();
+    const failedExec = new Set<number>();
+    for (const chk of digestChecks) {
+      if (Number(results[chk.stmtIdx]?.meta?.changes ?? 0) === 0) {
+        failedSettlements.add(chk.settlementIdx);
+        failedExec.add(chk.execIdx);
+      }
+    }
+    for (const idx of [...failedExec].sort((a, b) => b - a)) executed.splice(idx, 1);
+    if (!executed.length) {
+      return ok(c, t('mod.done'), { data: { count: 0, results: [] } });
+    }
 
     // 真删主题内附件的 R2 对象尽力清理（waitUntil 旁路；失败不影响 D1 一致性）
     purgeR2Objects(c.env, await getExecCtx(c), purgeAttachKeys);
 
-    // 精华差额结算（不触发组重算）：一次 DB.batch 结清全部精华变动
-    await settleDigestChanges({ db, cache }, digestSettlements);
+    // 精华差额结算（不触发组重算）：一次 DB.batch 结清全部精华变动。
+    // 传入请求开始时刻 ts，使幂等键绑定「同一次版务操作」，重复/并发提交生成同一键。
+    await settleDigestChanges(
+      { db, cache },
+      digestSettlements.filter((_, i) => !failedSettlements.has(i)),
+      ts,
+    );
     // 真删积分回扣 + 批量按新经验重算等级组（1 次 SELECT + 1 次 batch，取代逐 uid 往返）
     if (revokeEntries.length) {
       await revokeForPostDelete({ db, cache }, revokeEntries);

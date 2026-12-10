@@ -268,7 +268,7 @@ export function NavBarSettingPage() {
                     }
                   >
                     {r.iconUrl ? (
-                      <img src={r.iconUrl} alt="" className="size-full object-contain" />
+                      <img loading="lazy" decoding="async" src={r.iconUrl} alt="" className="size-full object-contain" />
                     ) : isIconName(r.icon) ? (
                       <Icon name={r.icon} className="size-4" />
                     ) : (

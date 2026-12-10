@@ -9,6 +9,8 @@ export interface Env {
    * 多域名部署下不要依赖它——运行时行为（Cookie Secure/CORS）按请求域走，主域名以后台配置优先。
    */
   SITE_URL?: string;
+  /** D1：构建/发布时注入的真实版本号，供 /api/health 给监控识别（非版本演进的事实源） */
+  APP_VERSION?: string;
   JWT_SECRET?: string;
   /** 后台轨独立签名密钥（T3-3）；缺省回退 JWT_SECRET */
   ADMIN_JWT_SECRET?: string;

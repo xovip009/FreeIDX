@@ -49,7 +49,7 @@ interface LightPayload {
   links: LightLink[];
   /** 标签定义（每行 名称|样式） */
   tags: LightTag[];
-  /** 帖子页「上一篇/下一篇」双卡（出厂默认关） */
+  /** 帖子页「上一篇/下一篇」双卡（C3 出厂默认开，后台仍可关闭） */
   preNextThread: boolean;
   /** 列表图片组张数 3/6/9（出厂 3） */
   summaryPic: number;
@@ -135,6 +135,18 @@ interface LightPayload {
   footerIconShow: boolean;
   /** 页脚版权行（theme_copyright_switch，出厂默认开） */
   themeCopyrightSwitch: boolean;
+  /** 页脚版权文案（footer_copyright）：空串时前台回落到动态默认「© 年份 站点名 · Powered by FreeIDX」 */
+  footerCopyright: string;
+  /** 上传图片水印开关（image_watermark，出厂默认关） */
+  imageWatermark: boolean;
+  /** 上传图片水印文字（image_watermark_text，空串时前台用站点名） */
+  imageWatermarkText: string;
+  /** 页脚访问统计条开关（visit_stat_show，出厂默认开） */
+  visitStatShow: boolean;
+  /** 统计条是否显示「本页」组（visit_stat_show_page，出厂默认开） */
+  visitStatShowPage: boolean;
+  /** 统计条分组顺序（visit_stat_order：0=今日/本站/本页，1=本页/本站/今日） */
+  visitStatOrder: 0 | 1;
   /** 顶栏搜索框（默认开以保留现有版式） */
   navSearchForm: boolean;
   /** 顶栏金币/积分显示（默认开） */
@@ -145,7 +157,7 @@ interface LightPayload {
   bodyFontStyle: 0 | 1 | 2;
   /** 主页背景开关（开启后用户可选预设背景并应用到个人卡/主页） */
   userBgSwitch: boolean;
-  /** 可选背景数量（默认 9：/theme-light/bgimg/bg-1..N.png） */
+  /** 可选背景数量（默认 20：主题已内置 /theme-light/bgimg/bg-1..20.png） */
   userBgNum: number;
   /** 暗色模式（含按时段自动） */
   darkMode: boolean;
@@ -230,7 +242,7 @@ export function parseLightConfig(config: Record<string, unknown>): LightPayload 
     slides: parseSlides(config),
     links: parseLinks(config),
     tags: parseTags(config),
-    preNextThread: on(config.pre_next_thread, false),
+    preNextThread: on(config.pre_next_thread, true),
     summaryPic: picN === 6 || picN === 9 ? picN : 3,
     dockSwitch: on(config.dock_switch, true),
     showAllReply: on(config.show_all_reply, true),
@@ -285,12 +297,18 @@ export function parseLightConfig(config: Record<string, unknown>): LightPayload 
     loginPageBanner: txt(config.login_page_banner),
     footerIconShow: on(config.footer_icon_show, true),
     themeCopyrightSwitch: on(config.theme_copyright_switch, true),
+    footerCopyright: txt(config.footer_copyright),
+    imageWatermark: on(config.image_watermark, false),
+    imageWatermarkText: txt(config.image_watermark_text).slice(0, 40),
+    visitStatShow: on(config.visit_stat_show, true),
+    visitStatShowPage: on(config.visit_stat_show_page, true),
+    visitStatOrder: Number(config.visit_stat_order) === 1 ? 1 : 0,
     navSearchForm: on(config.nav_search_form, true),
     headerGoldCount: on(config.header_gold_count, true),
     threadQuickAt: on(config.thread_quick_at, false),
     bodyFontStyle: fontN === 1 || fontN === 2 ? (fontN as 1 | 2) : 0,
     userBgSwitch: on(config.user_bg_switch, true),
-    userBgNum: Math.min(20, Math.max(1, Math.floor(Number(config.user_bg_num)) || 9)),
+    userBgNum: Math.min(20, Math.max(1, Math.floor(Number(config.user_bg_num)) || 20)),
     darkMode: on(config.dark_mode_switch, true),
     darkTime1: hour(config.dark_time_1, 19),
     darkTime2: hour(config.dark_time_2, 7),
@@ -323,6 +341,32 @@ const LIGHT_SCHEMA: ExtSchema = {
     "Les pages frontend du thème Jianlan sont intégrées ; ces réglages équivalent à la page de paramètres du thème. Tout laisser vide correspond à l'état d'usine : page Découvrir activée, carrousel et liens amis vides, style de liste 1, police HarmonyOS, mode sombre activé (bascule automatique de 19 h à 7 h le lendemain).",
   ),
   fields: [
+    {
+      key: 'visit_stat_show',
+      type: 'switch',
+      label: L('显示页脚访问统计条', '顯示頁腳訪問統計條', 'Show Footer Visit Stats', 'Показывать статистику в подвале', 'แสดงแถบสถิติที่ส่วนท้าย', 'Besuchsstatistik im Footer anzeigen', 'フッター訪問統計を表示', '푸터 방문 통계 표시', 'Mostrar estadísticas en el pie', 'Afficher les statistiques dans le pied'),
+      onValue: 1,
+      offValue: 0,
+      defaultOn: true,
+    },
+    {
+      key: 'visit_stat_show_page',
+      type: 'switch',
+      label: L('统计条显示本页数据', '統計條顯示本頁數據', 'Show Page Views in Stats Bar', 'Показывать данные страницы', 'แสดงข้อมูลหน้าปัจจุบัน', 'Seitenaufrufe in Statistikleiste anzeigen', '本ページの閲覧数を表示', '현재 페이지 통계 표시', 'Mostrar datos de la página', 'Afficher les données de la page'),
+      onValue: 1,
+      offValue: 0,
+      defaultOn: true,
+    },
+    {
+      key: 'visit_stat_order',
+      type: 'select',
+      label: L('统计条分组顺序', '統計條分組順序', 'Stats Group Order', 'Порядок групп статистики', 'ลำดับกลุ่มสถิติ', 'Reihenfolge der Statistikgruppen', '統計グループの順序', '통계 그룹 순서', 'Orden de grupos', 'Ordre des groupes'),
+      options: [
+        { value: 0, label: L('今日 → 本站 → 本页', '今日 → 本站 → 本頁', 'Today → Site → Page', 'Сегодня → Сайт → Страница', 'วันนี้ → ทั้งหมด → หน้า', 'Heute → Seite insgesamt → Aktuelle Seite', '今日 → サイト → ページ', '오늘 → 전체 → 페이지', 'Hoy → Sitio → Página', "Aujourd'hui → Site → Page") },
+        { value: 1, label: L('本页 → 本站 → 今日', '本頁 → 本站 → 今日', 'Page → Site → Today', 'Страница → Сайт → Сегодня', 'หน้า → ทั้งหมด → วันนี้', 'Aktuelle Seite → Gesamt → Heute', 'ページ → サイト → 今日', '페이지 → 전체 → 오늘', 'Página → Sitio → Hoy', 'Page → Site → Aujourd’hui') },
+      ],
+      initialValue: 0,
+    },
     {
       key: 'disc_page',
       type: 'switch',
@@ -612,9 +656,9 @@ const LIGHT_SCHEMA: ExtSchema = {
       ),
       onValue: 1,
       offValue: 0,
-      defaultOn: false,
+      defaultOn: true,
       help: L(
-        '开启后帖子楼层列表上方显示同版块上一篇/下一篇双卡。',
+        '开启后帖子楼层列表上方显示同版块上一篇/下一篇双卡；C3 起默认开启，关闭后同系列导航仍显示。',
         '開啟後帖子樓層清單上方會顯示同版塊上一篇/下一篇雙卡片。',
         'When on, two cards for the previous and next thread in the same forum appear above the floor list.',
         'После включения над списком сообщений темы показываются две карточки — предыдущая и следующая тема в том же разделе.',
@@ -1127,9 +1171,9 @@ const LIGHT_SCHEMA: ExtSchema = {
         'Número de fondos disponibles (1-20)',
         "Nombre d'arrière-plans disponibles (1-20)",
       ),
-      placeholder: '9',
+      placeholder: '20',
       help: L(
-        '预设背景图片数量，命为 bg-1.png…bg-N.png 置于 public/theme-light/bgimg/ 下，缺图回退默认 bg-0.webp。',
+        '内置 20 张差异化背景图；可按需调小数量。命名 bg-1.png…bg-N.png 置于 public/theme-light/bgimg/ 下，缺图回退默认 bg-0.webp。',
         '預設背景圖片的數量，命名為 bg-1.png…bg-N.png 並置於 public/theme-light/bgimg/ 目錄下，缺圖時退回預設的 bg-0.webp。',
         'Number of preset background images; name them bg-1.png through bg-N.png under public/theme-light/bgimg/, and a missing file falls back to the default bg-0.webp.',
         'Количество фоновых изображений из набора; файлы должны называться bg-1.png…bg-N.png и лежать в public/theme-light/bgimg/; при отсутствии файла используется фон bg-0.webp по умолчанию.',
@@ -1984,6 +2028,117 @@ const LIGHT_SCHEMA: ExtSchema = {
         '푸터 하단의 저작권/운영 정보 행.',
         'Línea inferior del pie de página con la información de copyright y ejecución.',
         "Ligne de copyright et d'informations de fonctionnement au bas du pied de page.",
+      ),
+    },
+    {
+      key: 'footer_copyright',
+      type: 'text',
+      label: L(
+        '页脚版权文案',
+        '頁腳版權文案',
+        'Footer Copyright Text',
+        'Текст копирайта в футере',
+        'ข้อความลิขสิทธิ์ส่วนท้ายเว็บ',
+        'Urheberrechtstext der Fußzeile',
+        'フッター著作権テキスト',
+        '푸터 저작권 문구',
+        'Texto de copyright del pie de página',
+        'Texte de copyright du pied de page',
+      ),
+      placeholder: L(
+        '留空显示默认：© 年份 站点名 · Powered by FreeIDX',
+        '留空顯示預設：© 年份 站點名 · Powered by FreeIDX',
+        'Leave empty for default: © year Site Name · Powered by FreeIDX',
+        'Оставьте пустым для значения по умолчанию: © год Имя сайта · Powered by FreeIDX',
+        'เว้นว่างเพื่อแสดงค่าเริ่มต้น: © ปี ชื่อเว็บ · Powered by FreeIDX',
+        'Leer lassen für Standard: © Jahr Site-Name · Powered by FreeIDX',
+        '空欄なら既定値：© 年 サイト名 · Powered by FreeIDX',
+        '비워 두면 기본값: © 연도 사이트명 · Powered by FreeIDX',
+        'Dejar vacío para el valor predeterminado: © año Nombre del sitio · Powered by FreeIDX',
+        'Laissez vide pour la valeur par défaut : © année Nom du site · Powered by FreeIDX',
+      ),
+      help: L(
+        '自定义页脚底部版权行文字；留空时显示默认文案（含当前年份与站点名）。此文案原样展示，不会自动替换年份。',
+        '自訂頁腳底部版權行文字；留空時顯示預設文案（含當前年份與站點名）。此文案原樣展示，不會自動替換年份。',
+        'Custom text for the bottom copyright line. Leave empty to show the default (current year and site name). Shown verbatim; the year is not substituted.',
+        'Свой текст строки копирайта внизу футера. Пусто — стандартный текст с текущим годом и названием сайта. Отображается дословно, год не подставляется.',
+        'ข้อความกำหนดเองสำหรับแถวลิขสิทธิ์ด้านล่าง ปล่อยว่างเพื่อแสดงค่าเริ่มต้น (ปีปัจจุบันและชื่อเว็บ) แสดงตามตัวอักษร ไม่แทนที่ปีอัตโนมัติ',
+        'Eigener Text für die Urheberrechtszeile im Footer. Leer lassen zeigt den Standardtext mit aktuellem Jahr und Site-Name. Wird unverändert angezeigt, das Jahr wird nicht ersetzt.',
+        'フッター下部の著作権行を自由に設定できます。空欄の場合は既定文案（当年とサイト名）を表示します。原文のまま表示され、年号は自動置換されません。',
+        '푸터 하단 저작권 문구를 자유롭게 설정합니다. 비워 두면 기본 문구(현재 연도와 사이트명)가 표시됩니다. 입력한 그대로 표시되며 연도는 자동 치환되지 않습니다.',
+        'Texto personalizado para la línea inferior de copyright. Vacío muestra el valor predeterminado (año actual y nombre del sitio). Se muestra tal cual; el año no se sustituye.',
+        'Texte personnalisé pour la ligne de copyright du bas. Vide : texte par défaut avec l’année en cours et le nom du site. Affiché tel quel, l’année n’est pas substituée.',
+      ),
+    },
+    {
+      key: 'image_watermark',
+      type: 'switch',
+      label: L(
+        '上传图片自动加水印',
+        '上傳圖片自動加水印',
+        'Watermark Uploaded Images',
+        'Добавлять водяной знак на загружаемые изображения',
+        'เพิ่มลายน้ำให้รูปที่อัปโหลด',
+        'Hochgeladenen Bildern Wasserzeichen hinzufügen',
+        'アップロード画像に透かしを入れる',
+        '업로드 이미지에 워터마크 추가',
+        'Añadir marca de agua a las imágenes subidas',
+        'Ajouter un filigrane aux images téléversées',
+      ),
+      help: L(
+        '开启后，前台在正文上传图片时由客户端 canvas 叠加水印。只对开启后新上传的图片生效，存量图片不变。',
+        '開啟後，前台在正文上傳圖片時由客戶端 canvas 疊加水印。只對開啟後新上傳的圖片生效，舊圖片不變。',
+        'When enabled, the front end draws the watermark client-side onto images uploaded in posts. Only newly uploaded images are affected; existing files stay unchanged.',
+        'Если включено, клиентская часть добавляет водяной знак на изображения при загрузке в сообщения. Действует только на новые файлы.',
+        'เมื่อเปิดใช้งาน หน้าบริการจะเพิ่มลายน้ำบนรูปที่อัปโหลดในกระทู้ เฉพาะรูปที่อัปโหลดใหม่เท่านั้น',
+        'Wenn aktiviert, zeichnet das Frontend das Wasserzeichen beim Hochladen von Bildern in Beiträgen clientseitig ein. Nur neue Uploads sind betroffen.',
+        '有効にすると、投稿内の画像アップロード時にクライアント側の canvas で透かしを描画します。新しくアップロードした画像のみに適用されます。',
+        '활성화하면 게시글에 이미지를 업로드할 때 클라이언트 canvas로 워터마크를 그립니다. 새로 업로드한 이미지에만 적용됩니다.',
+        'Al activarlo, el front end dibuja la marca de agua en el cliente al subir imágenes en publicaciones. Solo afecta a las imágenes nuevas.',
+        'Si activée, le front-end ajoute le filigrane côté client lors du téléversement d’images dans les messages. Seules les nouvelles images sont concernées.',
+      ),
+      onValue: 1,
+      offValue: 0,
+      defaultOn: false,
+    },
+    {
+      key: 'image_watermark_text',
+      type: 'text',
+      label: L(
+        '水印文字',
+        '浮水印文字',
+        'Watermark Text',
+        'Текст водяного знака',
+        'ข้อความลายน้ำ',
+        'Wasserzeichentext',
+        '透かしテキスト',
+        '워터마크 문구',
+        'Texto de la marca de agua',
+        'Texte du filigrane',
+      ),
+      placeholder: L(
+        '留空使用站点名',
+        '留空使用站點名',
+        'Leave empty to use the site name',
+        'Оставьте пустым, чтобы использовать название сайта',
+        'ปล่อยว่างเพื่อใช้ชื่อเว็บ',
+        'Leer lassen verwendet den Site-Namen',
+        '空欄ならサイト名を使用',
+        '비워 두면 사이트명 사용',
+        'Dejar vacío para usar el nombre del sitio',
+        'Laissez vide pour utiliser le nom du site',
+      ),
+      help: L(
+        '最长 40 字；留空自动取站点名。水印绘制在图片右下角的半透明底上。',
+        '最長 40 字；留空自動使用站點名。浮水印繪製在圖片右下角的半透明底上。',
+        'Up to 40 characters; empty falls back to the site name. Drawn on a translucent label at the bottom right.',
+        'До 40 символов; пустое значение заменяется названием сайта. Рисуется на полупрозрачной подложке в правом нижнем углу.',
+        'สูงสุด 40 อักขระ ปล่อยว่างจะใช้ชื่อเว็บ แสดงบนพื้นหลังโปร่งใสที่มุมขวาล่าง',
+        'Maximal 40 Zeichen; leer wird der Site-Name verwendet. Wird unten rechts auf halbtransparentem Grund gezeichnet.',
+        '最大 40 文字。空欄ならサイト名を使用。画像右下の半透明背景に描画されます。',
+        '최대 40자. 비워 두면 사이트명을 사용하며, 이미지 오른쪽 아래 반투명 배경에 표시됩니다.',
+        'Hasta 40 caracteres; vacío usa el nombre del sitio. Se dibuja sobre una etiqueta semitransparente abajo a la derecha.',
+        '40 caractères maximum ; vide, le nom du site est utilisé. Affiché sur un fond semi-transparent en bas à droite.',
       ),
     },
     {

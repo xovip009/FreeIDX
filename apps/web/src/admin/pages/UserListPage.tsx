@@ -247,12 +247,13 @@ export function UserListPage() {
         <div className="min-h-px flex-1">
           <Table
             flush
-            minWidth="min-w-[1060px]"
+            minWidth="min-w-[1180px]"
             head={[
               t('check_all', '全选'),
               'ID：',
               t('email', '邮箱'),
               t('username', '用户名'),
+              t('nickname', '昵称'),
               t('user_group', '用户组'),
               t('ban_status', '状态'),
               t('admin_user_reg_time', '注册时间'),
@@ -260,7 +261,7 @@ export function UserListPage() {
               t('create_ip', '创建 IP'),
               t('operation', '操作'),
             ]}
-            headCls={['w-[60px] text-center', 'w-[50px]', 'w-[150px]', 'w-[150px]', 'w-[100px]', 'w-[110px]', 'w-[100px]', 'w-[130px]', 'w-[100px]', 'w-[60px]']}
+            headCls={['w-[60px] text-center', 'w-[50px]', 'w-[150px]', 'w-[150px]', 'w-[120px]', 'w-[100px]', 'w-[110px]', 'w-[100px]', 'w-[130px]', 'w-[100px]', 'w-[60px]']}
           >
             {rows.map((r) => (
               <UserRow
@@ -386,10 +387,12 @@ function UserRow({
       </td>
       <td className="tabular-nums">{row.uid}</td>
       <td className="break-all">{row.email}</td>
-      <td>
+      <td className="break-all">
         {row.username}
         {manage && <Icon name="shield" className="ml-[.5rem] inline size-[1em] align-[-.125em]" />}
       </td>
+      {/* 昵称（0037）：空串回落用户名，与用户名并列显示便于识别同一人 */}
+      <td className="break-all text-muted-foreground">{row.nickname || row.username}</td>
       <td>{groupName}</td>
       <td>
         <BanBadge scope={row.ban_scope} until={row.ban_until} />

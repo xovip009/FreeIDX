@@ -1,8 +1,8 @@
 /**
  * 排行榜：
- *  - GET /api/rank/threads?range=all|week  首页右栏「总排行 / 周排行」（主题按浏览量倒序 top N）
+ *  - GET /api/rank/threads?range=all|day|week|month  首页右栏主题榜（按浏览量倒序 top N）
  *      all = 全站主题按浏览量倒序（缓存 1 天）；
- *      week = 最近一周创建的主题按 views 倒序（缓存 1 小时）。
+ *      day / week / month = 最近 1 / 7 / 30 天创建的主题按 views 倒序（缓存 1 小时）。
  *  - GET /api/rank/users?type=new|active|posts|wealth  首页右栏「新会员 / 活跃榜 / 帖子榜 / 财富榜」（16 人）
  *      new = uid 倒序（缓存 600s）、active = login_date 倒序、posts = posts 倒序、wealth = rmbs 倒序（缓存 1 天）。
  *  - GET /api/rank/list?sort=...&page=  个人中心「排行榜单」（全站用户 5 维分页表，实时查询无缓存）
@@ -13,9 +13,24 @@ import { Hono, type Context } from 'hono';
 import { Code } from '@freeidx/shared';
 import { AppError, ok } from '../../middleware/envelope';
 import type { Cache } from '../../core/cache';
+import type { D1b } from '../../core/db';
+import { loadForumlist, loadGrouplist } from '../../core/loaders';
+import { forumListAccessFilter } from '../../core/access';
 import { core, type ReadEnv } from '../shared';
 
 type Ctx = Context<ReadEnv>;
+
+/**
+ * 游客口径可见版块 fid。排行榜是匿名只读接口，主题标题会脱离版块列表暴露，
+ * 因此必须按 gid=0（游客）的 allowread 过滤私有版块，不能只靠 ok=1。
+ */
+async function visibleForumIds(db: D1b, cache: Cache): Promise<number[]> {
+  const [forumlist, grouplist] = await Promise.all([loadForumlist(cache, db), loadGrouplist(cache, db)]);
+  const visible = forumListAccessFilter(forumlist, 0, grouplist);
+  return Object.values(visible)
+    .map((f) => Number(f.fid))
+    .sort((a, b) => a - b);
+}
 
 /** 主题榜行（列表卡：序号徽章 + 主题链接，仅需 tid/subject） */
 interface RankThreadRow {
@@ -48,25 +63,37 @@ async function cached<T>(cache: Cache, key: string, ttl: number, loader: () => P
 export function rankRoutes(): Hono<ReadEnv> {
   const app = new Hono<ReadEnv>();
 
-  /** 主题榜：all = 全站浏览量倒序（缓存 1 天）；week = 最近一周创建（缓存 1h） */
+  /** 主题榜时间窗（天）：day=1 / week=7 / month=30；all 为全时段 */
+  const THREAD_RANGES = { day: 1, week: 7, month: 30 } as const;
+  type ThreadRange = keyof typeof THREAD_RANGES;
+
+  /** 主题榜：all = 全站浏览量倒序（缓存 1 天）；day/week/month = 最近 N 天创建（缓存 1h） */
   app.get('/api/rank/threads', async (c) => {
     const { db, cache } = core(c);
-    const range = c.req.query('range') === 'week' ? 'week' : 'all';
+    const q = c.req.query('range');
+    const range: ThreadRange | 'all' = q === 'day' || q === 'week' || q === 'month' ? q : 'all';
     const limit = intQuery(c, 'limit', 10, 1, 20);
-    const rows = await cached(cache, `rank:threads:${range}:${limit}`, range === 'all' ? 86400 : 3600, async () => {
-      if (range === 'week') {
-        const since = Math.floor(Date.now() / 1000) - 7 * 86400;
+    const fids = await visibleForumIds(db, cache);
+    if (!fids.length) return ok(c, 'ok', { data: { list: [] } });
+    const ph = fids.map(() => '?').join(',');
+    // 缓存键纳入可见版块摘要：后台改版块权限后旧副本不会被继续命中
+    const key = `rank:threads:${range}:${limit}:${fids.join(',')}`;
+    const rows = await cached(cache, key, range === 'all' ? 86400 : 3600, async () => {
+      if (range !== 'all') {
+        const since = Math.floor(Date.now() / 1000) - THREAD_RANGES[range] * 86400;
         return (
           await db
-            .prepare<RankThreadRow>('SELECT tid, subject FROM bbs_thread WHERE ok = 1 AND create_date > ? ORDER BY views DESC LIMIT ?')
-            .bind(since, limit)
+            .prepare<RankThreadRow>(
+              `SELECT tid, subject FROM bbs_thread WHERE ok = 1 AND create_date > ? AND fid IN (${ph}) ORDER BY views DESC LIMIT ?`,
+            )
+            .bind(since, ...fids, limit)
             .all()
         ).results;
       }
       return (
         await db
-          .prepare<RankThreadRow>('SELECT tid, subject FROM bbs_thread WHERE ok = 1 ORDER BY views DESC LIMIT ?')
-          .bind(limit)
+          .prepare<RankThreadRow>(`SELECT tid, subject FROM bbs_thread WHERE ok = 1 AND fid IN (${ph}) ORDER BY views DESC LIMIT ?`)
+          .bind(...fids, limit)
           .all()
       ).results;
     });
@@ -120,10 +147,13 @@ export function rankRoutes(): Hono<ReadEnv> {
   /** 版块热门（版块页右栏）：本版块主题按 views 倒序 top N */
   app.get('/api/rank/forum', async (c) => {
     const t = c.get('t');
-    const { db } = core(c);
+    const { db, cache } = core(c);
     const fid = Number(c.req.query('fid'));
     if (!Number.isInteger(fid) || fid <= 0) throw new AppError(Code.VALIDATION_ERROR, t('common.paramError'));
     const limit = intQuery(c, 'limit', 10, 1, 20);
+    // 版块热门同样按游客可见性校验：私有版块返回空列表，不给标题/存在性暗示
+    const fids = await visibleForumIds(db, cache);
+    if (!fids.includes(fid)) return ok(c, 'ok', { data: { list: [] } });
     const rows = (
       await db
         .prepare<RankThreadRow>('SELECT tid, subject FROM bbs_thread WHERE fid = ? AND ok = 1 ORDER BY views DESC LIMIT ?')

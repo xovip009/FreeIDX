@@ -2,28 +2,33 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useParams, useSearchParams } from 'react-router';
 import { ApiError, apiGet, fmtDate, toggleFollow } from '../../../lib/api';
-import { Code } from '@freeidx/shared';
+import { Code, levelOf, type FrontKey } from '@freeidx/shared';
 import { NotFoundPage } from './NotFoundPage';
 import { apiErrorMessage } from '../../../lib/errors';
 import { idParam } from '../../../lib/params';
 import { useT, useGroupName } from '../../../lib/i18n';
+import { themedBg } from '../../../lib/asset-url';
 import { Avatar } from '../../../components/Avatar';
 import { FollowUserList } from '../../../components/FollowUserList';
 import { PmButton } from '../../../components/PmButton';
 import { ThreadList } from '../../../components/ThreadList';
 import { UserReplyList } from '../../../components/UserReplyList';
 import { VBadge } from '../../../components/VBadge';
+import { Icon } from '../../../components/icons';
 import { useCursorThreads } from '../../../hooks/useCursorThreads';
 import { useAuth } from '../../../store/auth';
 import { useAuthModal } from '../../../store/authModal';
 import { useLight, userBgImage } from '../../../store/theme';
-import { Button, LinkButton, UserInfoRow, UserSideItem, cx } from '../../../components/ui';
+import { Button, LinkButton, QueryErrorRow, UserInfoRow, UserSideItem, cx } from '../../../components/ui';
 
 export interface UserProfile {
   uid: number;
   gid: number;
   groupName: string;
+  /** 注册时确定的全局唯一标识，普通用户不可改 */
   username: string;
+  /** 可改显示名（0037），空串时回落 username */
+  nickname: string;
   avatar: number;
   threads: number;
   posts: number;
@@ -39,7 +44,20 @@ export interface UserProfile {
   v: string;
   /** 主页背景预设编号（'0'=默认 bg-0.webp） */
   bgimg?: string;
+  /** A3 成长徽章公开子集：仅 id + 解锁态（不含进度数值，避免反推登录/签到次数） */
+  badges?: { id: string; unlocked: boolean }[];
 }
+
+/** A3 徽章 id → 多语言词条（与 MePage 同一映射；公开端点仅 id + unlocked） */
+const BADGE_KEYS: Record<string, FrontKey> = {
+  first_thread: 'badge_first_thread',
+  thread_10: 'badge_thread_10',
+  post_100: 'badge_post_100',
+  checkin_7: 'badge_checkin_7',
+  checkin_30: 'badge_checkin_30',
+  login_100: 'badge_login_100',
+  credit_1000: 'badge_credit_1000',
+};
 
 /** NumberBoard 磁贴（#f8f9fa 浅底 5px 圆角 + 加粗数字 + #909399 描述） */
 function NumTile({ value, label }: { value: number; label: string }) {
@@ -143,17 +161,17 @@ export function UserPage() {
           </LinkButton>
         </div>
 
-        {profile.isError && <p className="mb-4 text-sm text-destructive">{(profile.error as Error).message}</p>}
+        {profile.isError && <QueryErrorRow message={(profile.error as Error).message} onRetry={() => void profile.refetch()} retrying={profile.isFetching} />}
 
         {section === 'profile' ? (
           p && (
             <section className="zh-card mb-4 overflow-hidden">
               {/* 80px 背景图（默认 bg-0.webp，用户选了预设背景时以其为准）+ 上移 6rem 白边头像（.avatar-6） */}
               <div
-                className="h-[80px] w-full bg-[url(/theme-light/bg-0.webp)] bg-cover bg-center"
+                className="h-[80px] w-full bg-cover bg-center"
                 style={(() => {
                   const img = userBgImage(p.bgimg, light);
-                  return img ? { backgroundImage: img } : undefined;
+                  return { backgroundImage: img ?? themedBg('/theme-light/bg-0.webp') };
                 })()}
               />
               <div className="px-4 pb-5 sm:px-5">
@@ -194,6 +212,11 @@ export function UserPage() {
                 </div>
                 <h1 className="mt-3 flex flex-wrap items-center gap-2 break-all text-xl font-bold text-foreground">
                   {p.username}
+                  {p.nickname && p.nickname !== p.username && (
+                    <span className="text-sm font-normal text-muted-foreground" title={t('nickname_colon')}>
+                      {t('nickname_colon')}{p.nickname}
+                    </span>
+                  )}
                   {p.online && (
                     <span className="inline-flex items-center gap-1 text-xs font-normal text-[#00b96b]" title={t('online_label')}>
                       <span className="size-1.5 rounded-full bg-[#00b96b]" />
@@ -203,10 +226,30 @@ export function UserPage() {
                 </h1>
                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex rounded-full bg-brand px-2 py-0.5 text-[12px] leading-none text-white">UID:{p.uid}</span>
+                  <span className="inline-flex rounded-full bg-gradient-to-r from-brand to-info px-2 py-0.5 text-[12px] font-semibold leading-none text-white" title={t('level_label')}>
+                    {t('user_level_lv', { n: levelOf(p.credits).level })}
+                  </span>
                   {p.groupName && (
                     <span className="inline-flex rounded-full bg-info px-2 py-0.5 text-[12px] leading-none text-white">{gn(p.gid, p.groupName)}</span>
                   )}
                 </div>
+                {p.badges && p.badges.some((b) => b.unlocked) && (
+                  <div className="mt-3">
+                    <h3 className="mb-2 text-xs font-medium text-lt-grey">{t('badges_title')}</h3>
+                    <div className="flex flex-wrap gap-1.5">
+                      {p.badges.filter((b) => b.unlocked).map((b) => (
+                        <span
+                          key={b.id}
+                          title={t(BADGE_KEYS[b.id] ?? 'badge_first_thread')}
+                          className="inline-flex items-center gap-1 rounded-full border border-brand bg-brand/10 px-2 py-0.5 text-[11px] text-brand"
+                        >
+                          <Icon name="star" className="size-3" />
+                          {t(BADGE_KEYS[b.id] ?? 'badge_first_thread')}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {followErr && <p className="mt-2 text-xs text-destructive">{followErr}</p>}
                 <ul className="m-0 mt-4 grid list-none grid-cols-2 gap-2 p-0 sm:grid-cols-4">
                   <NumTile value={p.threads} label={t('posted_threads')} />
@@ -216,6 +259,8 @@ export function UserPage() {
                 </ul>
                 {/* user-info 资料行（#909399 标题 + 值，发丝线分隔） */}
                 <div className="mt-4 divide-y divide-zh-line border-t border-zh-line">
+                  <UserInfoRow title={t('username_colon')}>{p.username}</UserInfoRow>
+                  <UserInfoRow title={t('nickname_colon')}>{p.nickname || p.username}</UserInfoRow>
                   <UserInfoRow title={t('user_group_colon')}>{gn(p.gid, p.groupName)}</UserInfoRow>
                   <UserInfoRow title={t('description_colon')}>
                     {t('member_uid_prefix')}<b className="tabular-nums">{p.uid}</b>{t('member_uid_suffix')}<b>{fmtDate(p.createDate)}</b>

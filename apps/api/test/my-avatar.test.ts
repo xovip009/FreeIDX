@@ -8,6 +8,10 @@ import { avatarKey } from '../src/modules/my/routes';
 
 const now = () => Math.floor(Date.now() / 1000);
 const b64 = (n: number): string => btoa('x'.repeat(n));
+const b64bytes = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes));
+/** 合法 PNG 魔数 + IHDR 头（sniffImageExt 至少读 12 字节） */
+const pngBytes = (): Uint8Array =>
+  new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
 const AUTHOR = { uid: 1, gid: 1, username: 'admin', avatar: 7, password: 'x', salt: '', token_version: 0, email: 'a@b.c', threads: 2, posts: 5 };
 const GROUP_ADMIN = { gid: 1, allowattach: 1 };
 
@@ -68,13 +72,39 @@ describe('POST /api/me/avatar', () => {
 
   it('成功 → 写 R2 + user.avatar 时间戳（并清 avatar_auto 互斥）+ 反规范化回写 + url 带 ?v=', async () => {
     const e = env();
-    const res = await app.request('/api/me/avatar', { method: 'POST', headers: headers(), body: JSON.stringify({ data: b64(60) }) }, e.env as never);
+    const res = await app.request('/api/me/avatar', { method: 'POST', headers: headers(), body: JSON.stringify({ data: b64bytes(pngBytes()) }) }, e.env as never);
     const body = (await res.json()) as { code: number; data: { url: string; avatar: number } };
     expect(body.code).toBe(Code.OK);
     expect(body.data.url).toMatch(/^\/files\/avatar\/000\/1\.png\?v=\d{10}$/);
     expect(e.r2.store.has('avatar/000/1.png')).toBe(true);
     expect(e.calls.some((c) => /UPDATE bbs_user SET avatar = \?, avatar_auto = '0' WHERE uid = \?/.test(c.sql))).toBe(true);
     expect(e.calls.some((c) => /UPDATE bbs_thread SET avatar = \? WHERE uid = \?/.test(c.sql))).toBe(true);
+    expect(e.r2.store.get('avatar/000/1.png')?.contentType).toBe('image/png');
+  });
+
+  it('B2 魔数校验：HTML 字节拒收，不写 R2', async () => {
+    const e = env();
+    const bytes = new TextEncoder().encode('<script>alert(1)</script>');
+    const res = await app.request('/api/me/avatar', { method: 'POST', headers: headers(), body: JSON.stringify({ data: b64bytes(bytes) }) }, e.env as never);
+    expect(((await res.json()) as { code: number }).code).toBe(Code.FORM_FILE_TYPE_NOT_ALLOWED);
+    expect(e.r2.store.has('avatar/000/1.png')).toBe(false);
+  });
+
+  it('B2 魔数校验：随机字节（伪称图片）拒收，不写 R2', async () => {
+    const e = env();
+    const bytes = new Uint8Array(Array.from({ length: 32 }, (_, i) => i + 1));
+    const res = await app.request('/api/me/avatar', { method: 'POST', headers: headers(), body: JSON.stringify({ data: b64bytes(bytes) }) }, e.env as never);
+    expect(((await res.json()) as { code: number }).code).toBe(Code.FORM_FILE_TYPE_NOT_ALLOWED);
+    expect(e.r2.store.has('avatar/000/1.png')).toBe(false);
+  });
+
+  it('B2 魔数校验：合法 WebP 写盘且 Content-Type 用检测到的实际类型（路径仍为 .png）', async () => {
+    const e = env();
+    const bytes = new TextEncoder().encode('RIFF0000WEBPVP8 ');
+    const res = await app.request('/api/me/avatar', { method: 'POST', headers: headers(), body: JSON.stringify({ data: b64bytes(bytes) }) }, e.env as never);
+    expect(((await res.json()) as { code: number }).code).toBe(Code.OK);
+    expect(e.r2.store.has('avatar/000/1.png')).toBe(true);
+    expect(e.r2.store.get('avatar/000/1.png')?.contentType).toBe('image/webp');
   });
 });
 

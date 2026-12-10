@@ -9,11 +9,11 @@
  */
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import { Code, PageSize, normalizeContentLang, normForumNameI18n, normNameI18n, type AttachItem, type FavoriterItem, type PostItem, type PostReplyItem, type SearchUserHit, type ThreadListItem, type ThreadDetail } from '@freeidx/shared';
+import { Code, PageSize, normalizeContentLang, normForumNameI18n, normNameI18n, type AttachItem, type FavoriterItem, type PostItem, type PostReplyItem, type SearchUserHit, type SeriesThreadItem, type TagItem, type ThreadListItem, type ThreadDetail } from '@freeidx/shared';
 import { AppError, ok } from '../../middleware/envelope';
 import type { D1b, Stmt } from '../../core/db';
 import type { Cache } from '../../core/cache';
-import { lightPlugin } from '../../extensions/light';
+import { LIGHT_EXT_ID, lightPlugin, parseLightConfig } from '../../extensions/light';
 import {
   THREAD_LIST_COLS,
   THREAD_LIST_COLS_T,
@@ -23,6 +23,10 @@ import {
   P,
 } from '../../core/db/columns';
 import { cursorCond, shallowOffset } from '../../core/db/paginate';
+import { planFtsSearch } from '../../core/search-fts';
+import { loadHotKeywords, recordSearchKeyword } from '../../core/search-hot';
+import { loadSimilarCandidates, SIMILAR_RESULT_LIMIT } from '../../core/search-similar';
+import { suggestSimilarWords } from '@freeidx/shared';
 import {
   canDeletePost,
   canUpdatePost,
@@ -32,7 +36,9 @@ import {
   threadListAccessFilter,
 } from '../../core/access';
 import type { AccessCtx } from '../../core/access';
-import { loadForumlist, loadGrouplist, loadSetting, loadViewer, makeAccessCtx } from '../../core/loaders';
+import { loadForumlist, loadGrouplist, loadSetting, loadViewer, makeAccessCtx, reqIp } from '../../core/loaders';
+import { ipToLong } from '../../core/auth/session';
+import { ACTION_LIMITS, actionRateAllow } from '../../core/rate-limit';
 import { canSeeUnapproved, hasSeeCheck } from '../../core/check';
 import { loadExtConfig } from '../../core/ext-store';
 import { isEnabled, loadExtensionsState } from '../../core/extensions/registry';
@@ -277,7 +283,7 @@ async function queryTopThreads(
     .prepare<ThreadRow>(
       `SELECT ${THREAD_LIST_COLS_T} FROM bbs_thread_top tt JOIN ${T} t ON t.tid = tt.tid
        WHERE ${cond}${okCond}${langCond}
-       ORDER BY tt.top DESC, tt.top_at DESC, t.tid DESC LIMIT 30`,
+       ORDER BY tt.top DESC, tt.top_at DESC, t.tid DESC LIMIT ${PageSize.TOP_LIST}`,
     )
     .bind(...params)
     .all();
@@ -429,32 +435,104 @@ export function threadRoutes(): Hono<ReadEnv> {
   });
 
   /**
+   * C1 标签聚合：按已过审主题反规范化 tags 列统计全站标签，供 /tags 聚合页与详情页「同系列」入口共用。
+   * 只统计当前访问者可读版块内的 ok=1 主题，避免待审/私密版块标签经聚合接口泄露。
+   * 样式映射取自 light.tags 配置；未配置的标签仍会下发（前台回落 primary），避免旧帖标签在聚合页消失。
+   */
+  app.get('/api/tags', async (c) => {
+    const { db, cache } = core(c);
+    const [forumlist, grouplist, viewer, config] = await Promise.all([
+      loadForumlist(cache, db),
+      loadGrouplist(cache, db),
+      loadViewer(cache, db, c),
+      loadExtConfig(cache, db, LIGHT_EXT_ID),
+    ]);
+    const ctx = makeAccessCtx(viewer, forumlist, grouplist);
+    const readable = readableFids(ctx, forumlist);
+    if (!readable.length) return ok(c, 'ok', { data: { list: [] as TagItem[] } });
+    const rows = await db
+      .prepare<{ tags: string | null }>(
+        `SELECT tags FROM ${T} WHERE ok = 1 AND fid IN (${readable.map(() => '?').join(',')})`,
+      )
+      .bind(...readable)
+      .all();
+    const counts = new Map<string, number>();
+    for (const row of rows.results) {
+      const names = new Set(
+        String(row.tags ?? '')
+          .split(',')
+          .map((x) => x.trim().slice(0, 12))
+          .filter(Boolean),
+      );
+      for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    const styles = new Map(parseLightConfig(config).tags.map((x) => [x.name, x.style]));
+    const list: TagItem[] = [...counts.entries()]
+      .map(([name, count]) => ({ name, count, ...(styles.has(name) ? { style: styles.get(name) } : {}) }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+      .slice(0, 100);
+    return ok(c, 'ok', { data: { list } });
+  });
+
+  /**
+   * B2 热搜词：近 24 小时搜索次数 TOP 10（bbs_rate_counter 小时桶聚合，L2 缓存 600s）。
+   * 只读公开接口，不暴露用户信息；无关键词时前端搜索页展示。
+   */
+  app.get('/api/search/hot', async (c) => {
+    const { db, cache } = core(c);
+    const list = await loadHotKeywords(db, cache, now());
+    return ok(c, 'ok', { data: { list } });
+  });
+
+  /**
    * 站内搜索（页头搜索框落点，idx_search）：range=thread（默认，仅标题）| all（标题+正文）| user（用户名）。
    * 限当前用户组可读版块、浅分页；关键词高亮由前台按 keyword 包裹（后端不注入 HTML）。
    */
   app.get('/api/search', async (c) => {
     const { db, cache } = core(c);
+    // F2：搜索前置频控。空 q 也计数（脚本常用空查询探活），但配额宽松；
+    // 匿名仅 IP 闸，登录 uid+IP 双闸；不用结果缓存——搜索结果含 viewer 可见性，
+    // 缓存会串号私密/待审内容，宁可多一次 D1 也不能泄露。
+    const ip = ipToLong(reqIp(c));
+    const probe = await loadViewer(cache, db, c);
+    if (!(await actionRateAllow(db, 'search_ip', probe.uid, ip, ACTION_LIMITS.search_ip))) {
+      throw new AppError(Code.RATE_LIMITED, c.get('t')('write.tooFast'));
+    }
     const q = (c.req.query('q') ?? '').trim().slice(0, 64);
     const rangeRaw = c.req.query('range');
     const range = rangeRaw === 'all' || rangeRaw === 'user' ? rangeRaw : 'thread';
     const page = Math.max(1, intParam(c.req.query('page'), 1));
     const size = PageSize.USER_THREAD_LIST;
 
-    const [forumlist, grouplist, viewer, setting] = await Promise.all([
+    const [forumlist, grouplist, setting] = await Promise.all([
       loadForumlist(cache, db),
       loadGrouplist(cache, db),
-      loadViewer(cache, db, c),
       loadSetting(cache, db),
     ]);
+    const viewer = probe; // 频控阶段已装载，复用避免 session touch 重复排队
     const ctx = makeAccessCtx(viewer, forumlist, grouplist);
     const readable = readableFids(ctx, forumlist);
     /* 内容语言筛选：与列表同一口径（站点未开启时忽略参数；all/非法值 = 不过滤） */
     const lang = Number(setting.contentLang) > 0 ? normalizeContentLang(c.req.query('lang')) || undefined : undefined;
-    const empty = { keyword: q, range, list: [] as ThreadListItem[], users: [] as SearchUserHit[], page, size, total: 0, totalPage: 1 };
+    /* A1 相似词：零结果时计算，候选来自热搜词 + 可读版块标签词云，L2 缓存，
+     * 纯函数编辑距离排序。fail-open 由加载器内部保证。user 档同样给热搜词相近建议。 */
+    const similarFor = async (): Promise<string[]> => {
+      if ([...q].length < 2) return [];
+      const candidates = await loadSimilarCandidates(db, cache, readable, now());
+      return suggestSimilarWords(q, candidates, SIMILAR_RESULT_LIMIT);
+    };
+    const empty = { keyword: q, range, list: [] as ThreadListItem[], users: [] as SearchUserHit[], page, size, total: 0, totalPage: 1, similar: [] as string[] };
     if (!q) return ok(c, 'ok', { data: empty });
+    /* B2 热搜词：有效搜索写小时桶计数（fail-soft，不阻断搜索）；联想/后续翻页也计数属实。 */
+    await recordSearchKeyword(db, q, now());
     const like = likeOf(q);
     // 多关键词（空白分隔，≤4 个）AND 匹配；标题/正文范围共用
     const termLikes = q.split(/\s+/).filter(Boolean).slice(0, 4).map(likeOf);
+    /* A1 FTS5：≥3 码点的词走 trigram 索引候选集（MATCH + bm25 引擎优化），短词回退 LIKE。
+     * 候选集只替换「命中判定」，可见性/lang/fid/uid/days 过滤、摘要 snippet、排序原样保留——
+     * 保证搜索语义与权限零回归；ft_thread/ft_post 由迁移 0045 的触发器自动同步，无写路径改动。 */
+    const fts = planFtsSearch(q, 'subject'); // ft_thread 限定 subject，与 LIKE 回退的标题口径一致
+    const ftsBody = planFtsSearch(q); // ft_post 仅 message 一列，无需列限定
 
     // range=user：按用户名模糊匹配（idx_search 的「用户」范围；公开字段零敏感）
     if (range === 'user') {
@@ -481,36 +559,71 @@ export function threadRoutes(): Hono<ReadEnv> {
           ...(auto ? { avatar_auto: auto } : {}),
         };
       });
-      return ok(c, 'ok', { data: { ...empty, users, total, totalPage: totalPageOf(total, size) } });
+      // user 档零结果也尝试相似词（热搜词候选仍有效；标签词云在 user 档跳过）
+      const similar = total === 0 ? await similarFor() : [];
+      return ok(c, 'ok', { data: { ...empty, users, total, totalPage: totalPageOf(total, size), similar } });
     }
 
-    if (!readable.length) return ok(c, 'ok', { data: empty });
+    if (!readable.length) return ok(c, 'ok', { data: { ...empty, similar: await similarFor() } });
     const seeCheck = hasSeeCheck(grouplist[viewer.gid]);
     // 多关键词 AND：range=all 每词可命中标题或任意楼层正文；range=thread 仅标题
-    const conds: string[] = [];
-    const matchParams: string[] = [];
-    for (const lk of termLikes) {
-      if (range === 'all') {
-        // 楼层正文匹配须过审（p.ok=1）：待审/回收楼层正文不得被搜索命中（审核可见性口径与主题级 canSeeUnapproved 对齐）
-        conds.push(
-          `(subject LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM ${P} p WHERE p.tid = ${T}.tid AND p.ok = 1 AND p.message LIKE ? ESCAPE '\\'))`,
-        );
-        matchParams.push(lk, lk);
-      } else {
-        conds.push(`subject LIKE ? ESCAPE '\\'`);
-        matchParams.push(lk);
+    let match: string;
+    let matchParams: string[];
+    if (fts.usable) {
+      /* FTS5 候选集：MATCH 表达式把多词 AND 交给引擎（ft_thread 索引 subject/tags/summary，
+       * ft_post 索引 message）。external-content 表用 rowid 关联主表，命中即候选 tid。
+       * range=all 正文侧同样要求 p.ok=1（与 LIKE 回退口径一致）：待审/回收楼层不参与命中。 */
+      /* MATCH 表达式内联为 SQL 字面量（单引号翻倍）：D1 对 `MATCH ?` 绑定参数的处理与字面量
+       * 不等价（线上实测绑定参数 0 结果、字面量正常）。表达式由纯函数生成：列名白名单校验、
+       * 词内双引号已翻倍转义，此处再对单引号翻倍即可，无 SQL 注入面。 */
+      const sqlLit = (expr: string) => `'${expr.replace(/'/g, "''")}'`;
+      match =
+        range === 'all'
+          ? `(${T}.tid IN (SELECT rowid FROM ft_thread WHERE ft_thread MATCH ${sqlLit(fts.matchExpr)}) OR ${T}.tid IN (SELECT p.tid FROM ${P} p JOIN ft_post ON ft_post.rowid = p.pid WHERE p.ok = 1 AND ft_post MATCH ${sqlLit(ftsBody.matchExpr)}))`
+          : `${T}.tid IN (SELECT rowid FROM ft_thread WHERE ft_thread MATCH ${sqlLit(fts.matchExpr)})`;
+      matchParams = [];
+    } else {
+      const conds: string[] = [];
+      matchParams = [];
+      for (const lk of termLikes) {
+        if (range === 'all') {
+          // 楼层正文匹配须过审（p.ok=1）：待审/回收楼层正文不得被搜索命中（审核可见性口径与主题级 canSeeUnapproved 对齐）
+          conds.push(
+            `(subject LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM ${P} p WHERE p.tid = ${T}.tid AND p.ok = 1 AND p.message LIKE ? ESCAPE '\\'))`,
+          );
+          matchParams.push(lk, lk);
+        } else {
+          conds.push(`subject LIKE ? ESCAPE '\\'`);
+          matchParams.push(lk);
+        }
       }
+      match = conds.length ? `(${conds.join(' AND ')})` : '1=0';
     }
-    const match = conds.length ? `(${conds.join(' AND ')})` : '1=0';
     const langCond = lang ? ' AND lang = ?' : '';
     const langParams = lang ? [lang] : [];
+    /* C1 搜索筛选：fid 版块 / uid 作者 / days 最近 N 天。fid 必须落在可读集合内，
+     * 否则直接返回空（防止通过筛选探测私密版块）。三者都追加在 where，COUNT 与取数共用。 */
+    const fidRaw = Number(c.req.query('fid') ?? 0) | 0;
+    const fidFilter = fidRaw > 0 ? fidRaw : 0;
+    const uidFilter = Math.max(0, Number(c.req.query('uid') ?? 0) | 0);
+    const daysRaw = Number(c.req.query('days') ?? 0) | 0;
+    const daysFilter = daysRaw >= 1 && daysRaw <= 3650 ? daysRaw : 0;
+    const filterCond = `${fidFilter ? ' AND fid = ?' : ''}${uidFilter ? ' AND uid = ?' : ''}${daysFilter ? ' AND last_date >= ?' : ''}`;
+    const filterParams = [
+      ...(fidFilter ? [fidFilter] : []),
+      ...(uidFilter ? [uidFilter] : []),
+      ...(daysFilter ? [now() - daysFilter * 86400] : []),
+    ];
     // ok 可见性下推（与列表同口径）：COUNT 与取数必须一致，否则 totalPage 与实际可翻页数不符
     const okCond = seeCheck ? ` AND ${T}.ok <> -2` : ` AND (${T}.ok = 1 OR (${T}.uid = ? AND ${T}.ok <> -2))`;
     const okParams = seeCheck ? [] : [viewer.uid];
-    const where = `WHERE ${match} AND fid IN (${readable.map(() => '?').join(',')})${okCond}${langCond}`;
+    const where = `WHERE ${match} AND fid IN (${readable.map(() => '?').join(',')})${okCond}${langCond}${filterCond}`;
     const cnt = await db
       .prepare<{ c: number }>(`SELECT COUNT(*) AS c FROM ${T} ${where}`)
-      .bind(...matchParams, ...okParams, ...readable, ...langParams)
+      /* 绑定顺序必须与 SQL 中 ? 出现顺序一致：match → fid IN(readable) → okCond(okParams) → lang → filter。
+       * 历史 bug：okParams 与 readable 位置颠倒，导致游客 uid=0 绑进 fid IN、最后一个 fid 绑到 okCond，
+       * fid=8 等末位版块主题永远搜不到（FTS5 改动暴露于此）。 */
+      .bind(...matchParams, ...readable, ...okParams, ...langParams, ...filterParams)
       .first<{ c: number }>();
     const total = Number(cnt?.c ?? 0);
     const off = shallowOffset(page, size);
@@ -523,7 +636,7 @@ export function threadRoutes(): Hono<ReadEnv> {
       .prepare<ThreadRow & { snippet_raw?: string | null }>(
         `SELECT ${THREAD_LIST_COLS}${snippetSql} FROM ${T} ${where} ORDER BY tid DESC ${off.sql}`,
       )
-      .bind(...(snippetSql ? [termLikes[0]] : []), ...matchParams, ...okParams, ...readable, ...langParams, ...off.params)
+      .bind(...(snippetSql ? [termLikes[0]] : []), ...matchParams, ...readable, ...okParams, ...langParams, ...filterParams, ...off.params)
       .all();
 
     // 作者 V 头衔 + 预设头像按页批量一次补查（随行下发，仅激活者带字段）
@@ -545,8 +658,41 @@ export function threadRoutes(): Hono<ReadEnv> {
         size,
         total,
         totalPage: totalPageOf(total, size),
+        similar: total === 0 ? await similarFor() : [],
       },
     });
+  });
+
+  /**
+   * GET /api/threads/hot-favorites?days=&limit=：热门收藏（窗口内收藏数倒序）
+   * 必须注册在 `/api/threads/:tid` **之前**：TrieRouter 同级静态段与动态段并存时按注册顺序
+   * 匹配，晚注册会被 :tid='hot-favorites' 吃掉并返回「主题不存在」，卡片永远显示暂无。
+   * 统计窗口内（默认 30 天）按收藏数倒序；仅已过审主题；版块可读性按统一口径过滤。
+   */
+  app.get('/api/threads/hot-favorites', async (c) => {
+    const { db, cache } = core(c);
+    const [forumlist, grouplist, viewer] = await Promise.all([
+      loadForumlist(cache, db),
+      loadGrouplist(cache, db),
+      loadViewer(cache, db, c),
+    ]);
+    const ctx = makeAccessCtx(viewer, forumlist, grouplist);
+    const days = Math.min(365, Math.max(1, intParam(c.req.query('days'), 30)));
+    const limit = Math.min(50, Math.max(1, intParam(c.req.query('limit'), 10)));
+    const since = now() - days * 86400;
+    const r = await db
+      .prepare<{ tid: number; subject: string; fid: number; top: number; favorites: number }>(
+        `SELECT t.tid, t.subject, t.fid, t.top, COUNT(*) AS favorites
+         FROM bbs_favorite f INNER JOIN ${T} t ON t.tid = f.tid
+         WHERE t.ok = 1 AND f.create_date >= ?
+         GROUP BY t.tid ORDER BY favorites DESC, t.tid DESC LIMIT ?`,
+      )
+      .bind(since, limit * 2)
+      .all();
+    const list = threadListAccessFilter(ctx, r.results)
+      .slice(0, limit)
+      .map((x) => ({ tid: Number(x.tid), subject: String(x.subject ?? ''), favorites: Number(x.favorites ?? 0) }));
+    return ok(c, 'ok', { data: { list, days, limit } });
   });
 
   app.get('/api/threads/:tid', async (c) => {
@@ -564,6 +710,7 @@ export function threadRoutes(): Hono<ReadEnv> {
       loadSetting(cache, db),
     ]);
     const ctx = makeAccessCtx(viewer, forumlist, grouplist);
+    const readable = readableFids(ctx, forumlist);
 
     /**
      * 读路径批量化（§6.4「聚合接口一律 DB.batch」）：原实现是 8 轮**串行** D1 往返
@@ -701,6 +848,27 @@ export function threadRoutes(): Hono<ReadEnv> {
         )
         .bind(thread.fid, tid, thread.fid, tid),
     );
+    /* C3 同系列：当前主题带标签时，按任一共同标签取同版可读已过审主题（最多候选 12 条）。
+       与 related 插件相互独立：这里只做轻量「同系列」导航，插件停用/未配置也不影响。 */
+    const seriesTags = [
+      ...new Set(
+        String(thread.tags ?? '')
+          .split(',')
+          .map((x) => x.trim().slice(0, 12))
+          .filter(Boolean),
+      ),
+    ].slice(0, 5);
+    if (seriesTags.length && readable.length)
+      pushC(
+        'series',
+        db
+          .prepare(
+            `SELECT tid,subject,tags FROM ${T} WHERE tid <> ? AND ok = 1 AND fid IN (${readable.map(() => '?').join(',')})
+             AND (${seriesTags.map(() => `instr(','||tags||',', ?) > 0`).join(' OR ')})
+             ORDER BY tid DESC LIMIT ?`,
+          )
+          .bind(tid, ...readable, ...seriesTags.map((x) => `,${x},`), 12),
+      );
     if (needFirstFmt)
       pushC('firstFmt', db.prepare(`SELECT message_fmt FROM ${P} WHERE tid = ? AND isfirst = 1`).bind(tid));
     const cRes = await db.batch(cStmts);
@@ -736,6 +904,21 @@ export function threadRoutes(): Hono<ReadEnv> {
 
     const quotedRows = takeC('quoted') as unknown as Array<{ pid: number; uid: number; message_fmt: string }>;
     const neighborRows = takeC('neighbors') as unknown as Array<{ tid: number; subject: string }>;
+    /* 同系列按共同标签数优先、tid 倒序兜底；最多 5 条，只有当前帖有标签时才产生这条查询。 */
+    const series: SeriesThreadItem[] = takeC('series')
+      .map((r) => {
+        const row = r as { tid: number; subject: string; tags?: string | null };
+        const own = new Set(String(row.tags ?? '').split(',').map((x) => x.trim()).filter(Boolean));
+        return {
+          tid: Number(row.tid),
+          subject: String(row.subject ?? ''),
+          shared: seriesTags.filter((x) => own.has(x)).length,
+        };
+      })
+      .filter((x) => x.shared > 0)
+      .sort((a, b) => b.shared - a.shared || b.tid - a.tid)
+      .slice(0, 5)
+      .map(({ tid: seriesTid, subject }) => ({ tid: seriesTid, subject }));
 
     const hasPayBlocks = /\[ttPay\][\s\S]*?\[\/ttPay\]/i.test(
       needFirstFmt
@@ -898,6 +1081,8 @@ export function threadRoutes(): Hono<ReadEnv> {
       /** 上一篇/下一篇（同版块 tid 邻接；无则 null） */
       prev: prevRow ? { tid: prevRow.tid, subject: prevRow.subject } : null,
       next: nextRow ? { tid: nextRow.tid, subject: nextRow.subject } : null,
+      /** C3 同系列（按标签命中；无标签或无同系列为空数组） */
+      series,
     };
     return ok(c, 'ok', { data: detail });
   });
@@ -1266,36 +1451,6 @@ export function threadRoutes(): Hono<ReadEnv> {
       };
     });
     return ok(c, 'ok', { data: { list, threshold, limit } });
-  });
-
-  /**
-   * GET /api/threads/hot-favorites?days=&limit=：热门收藏（窗口内收藏数倒序）
-   * 统计窗口内（默认 30 天）按收藏数倒序；仅已过审主题；版块可读性按统一口径过滤。
-   */
-  app.get('/api/threads/hot-favorites', async (c) => {
-    const { db, cache } = core(c);
-    const [forumlist, grouplist, viewer] = await Promise.all([
-      loadForumlist(cache, db),
-      loadGrouplist(cache, db),
-      loadViewer(cache, db, c),
-    ]);
-    const ctx = makeAccessCtx(viewer, forumlist, grouplist);
-    const days = Math.min(365, Math.max(1, intParam(c.req.query('days'), 30)));
-    const limit = Math.min(50, Math.max(1, intParam(c.req.query('limit'), 10)));
-    const since = now() - days * 86400;
-    const r = await db
-      .prepare<{ tid: number; subject: string; fid: number; top: number; favorites: number }>(
-        `SELECT t.tid, t.subject, t.fid, t.top, COUNT(*) AS favorites
-         FROM bbs_favorite f INNER JOIN ${T} t ON t.tid = f.tid
-         WHERE t.ok = 1 AND f.create_date >= ?
-         GROUP BY t.tid ORDER BY favorites DESC, t.tid DESC LIMIT ?`,
-      )
-      .bind(since, limit * 2)
-      .all();
-    const list = threadListAccessFilter(ctx, r.results)
-      .slice(0, limit)
-      .map((x) => ({ tid: Number(x.tid), subject: String(x.subject ?? ''), favorites: Number(x.favorites ?? 0) }));
-    return ok(c, 'ok', { data: { list, days, limit } });
   });
 
   /**

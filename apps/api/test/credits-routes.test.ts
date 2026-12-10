@@ -89,6 +89,13 @@ describe('POST /api/threads/:tid/pay（付费主题购买）', () => {
     expect(r.calls.some((c) => /INSERT INTO bbs_user_pay/.test(c.sql))).toBe(false);
   });
 
+  it('作者缺失（uid=0）→ NOT_FOUND，零写入（买家余额/流水不变）', async () => {
+    const r = makeEnv(rules({ 'SELECT tid,uid,subject,content_buy,content_buy_type FROM bbs_thread WHERE tid = \\?': { first: { tid: 9, uid: 0, subject: '付费主题', content_buy: 500, content_buy_type: 1 } } }));
+    const res = await app.request('/api/threads/9/pay', { method: 'POST', headers: headers() }, r.env);
+    expect((await jsonOf(res)).code).toBe(Code.NOT_FOUND);
+    expect(r.calls.some((c) => /INSERT INTO bbs_paylist|INSERT INTO bbs_user_pay|INSERT INTO bbs_point_log|UPDATE bbs_user SET/.test(c.sql))).toBe(false);
+  });
+
   it('已购 → OK 幂等返回，不重复扣款', async () => {
     const r = makeEnv(rules({ '^SELECT plid FROM bbs_paylist WHERE tid = \\? AND uid = \\? AND type = 1': { first: { plid: 1 } } }));
     const res = await app.request('/api/threads/9/pay', { method: 'POST', headers: headers() }, r.env);

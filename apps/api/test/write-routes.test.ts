@@ -49,7 +49,9 @@ function baseRules(): SqlRule[] {
     { test: /SELECT uid,gid,credits FROM bbs_user WHERE uid IN/, rows: (p: readonly unknown[]) => p.map((u) => ({ uid: Number(u), gid: 1, credits: 0 })) },
     // 主题读取
     { test: /FROM bbs_thread WHERE tid = \?/, first: () => threadRow() },
-    // 引用/编辑/删除：按 pid 读回帖
+    // 引用/编辑：按 pid 读回帖（编辑端点 SELECT 带 message_fmt 作 CAS 基线）
+    { test: /SELECT pid,tid,uid,isfirst,message_fmt FROM bbs_post WHERE pid/, first: (p: readonly unknown[]) => ({ pid: Number(p[0]), tid: 9, uid: 1, isfirst: 0, message_fmt: '<p>old</p>' }) },
+    // 删除：按 pid 读回帖（未带 message_fmt）
     { test: /SELECT pid,tid,uid,isfirst FROM bbs_post WHERE pid/, first: (p: readonly unknown[]) => ({ pid: Number(p[0]), tid: 9, uid: 1, isfirst: 0 }) },
     // 删除回帖：postPurgeStmts 联表读取（B1 后含 ok/create_date/fid；ok=1 → 回退 thread.posts/todayposts）
     { test: /SELECT p\.pid,p\.tid,p\.uid,p\.isfirst,p\.ok,p\.create_date,t\.fid FROM bbs_post p INNER JOIN bbs_thread/, first: (p: readonly unknown[]) => ({ pid: Number(p[0]), tid: 9, uid: 1, isfirst: 0, ok: 1, create_date: 1699999000, fid: 1 }) },
@@ -143,9 +145,9 @@ describe('内容写接口集成（T2-6 DoD）', () => {
     expect(sqls).toMatch(/INSERT INTO bbs_mypost/);
     expect(sqls).toMatch(/threads = threads \+ 1/);
     expect(sqls).toMatch(/todaythreads = todaythreads \+ 1/);
-    // 28 = 原 25 + 3（forumlist 移出 KV 走 L2：装载 1 SELECT + 回填 1 REPLACE + 失效 1 DELETE）
-    // 代价是 3 条 D1 查询（免费层 50 条/次，仍远未触顶），换来的是 KV 1,000 写/天不再成为发帖天花板
-    expect(r.calls.length).toBeLessThanOrEqual(30);
+    // 32 = 原 25 + 3（forumlist 走 L2）+ 4（A2 发帖频控 uid/IP 双维度：2 SELECT + 2 REPLACE）
+    // 代价是 7 条 D1 查询（免费层 50 条/次，仍远未触顶），换来 KV 1,000 写/天不再是发帖天花板 + 刷帖防护
+    expect(r.calls.length).toBeLessThanOrEqual(34);
   });
 
   it('POST 主题：版块绑定语言（0024）→ 忽略用户选择与自动检测，强制落该语言', async () => {
@@ -247,8 +249,8 @@ describe('内容写接口集成（T2-6 DoD）', () => {
 
   it('编辑 isfirst：改 subject + 移动版块触发 forum threads ±1 + thread_top fid 更新 + forumlist 缓存失效', async () => {
     const rules = baseRules();
-    const pr = rules.find((x) => /SELECT pid,tid,uid,isfirst FROM bbs_post WHERE pid/.test(x.test.source));
-    if (pr) pr.first = (p: readonly unknown[]) => ({ pid: Number(p[0]), tid: 9, uid: 1, isfirst: 1 });
+    const pr = rules.find((x) => /SELECT pid,tid,uid,isfirst,message_fmt FROM bbs_post WHERE pid/.test(x.test.source));
+    if (pr) pr.first = (p: readonly unknown[]) => ({ pid: Number(p[0]), tid: 9, uid: 1, isfirst: 1, message_fmt: '<p>old</p>' });
     const r = makeEnv(rules);
     const res = await app.request('/api/posts/100', { method: 'PUT', headers: authed(r), body: JSON.stringify({ subject: '改后的新标题', fid: 2, message: '编辑正文', doctype: 0 }) }, r.env as never);
     expect((await jsonOf(res)).code).toBe(Code.OK);
@@ -263,8 +265,8 @@ describe('内容写接口集成（T2-6 DoD）', () => {
 
   it('编辑 isfirst：绑定版块 → 存量主题的 lang 对齐到版块绑定值（0024 强一致）', async () => {
     const rules = baseRules();
-    const pr = rules.find((x) => /SELECT pid,tid,uid,isfirst FROM bbs_post WHERE pid/.test(x.test.source));
-    if (pr) pr.first = (p: readonly unknown[]) => ({ pid: Number(p[0]), tid: 9, uid: 1, isfirst: 1 });
+    const pr = rules.find((x) => /SELECT pid,tid,uid,isfirst,message_fmt FROM bbs_post WHERE pid/.test(x.test.source));
+    if (pr) pr.first = (p: readonly unknown[]) => ({ pid: Number(p[0]), tid: 9, uid: 1, isfirst: 1, message_fmt: '<p>old</p>' });
     const tr = rules.find((x) => /FROM bbs_thread WHERE tid = \?/.test(x.test.source));
     if (tr) tr.first = () => threadRow({ lang: 'zh' });
     const fl = rules.find((x) => /FROM bbs_forum ORDER BY/.test(x.test.source));
@@ -276,11 +278,24 @@ describe('内容写接口集成（T2-6 DoD）', () => {
     expect(upd?.params).toEqual(['ja', 9]);
   });
 
+  it('编辑 CAS：正文已被他人修改（changes=0）→ 冲突，不写附件关联', async () => {
+    const rules = baseRules();
+    // fake-D1 首个匹配优先，必须 unshift 到通用 UPDATE 规则之前
+    rules.unshift({ test: /UPDATE bbs_post SET doctype = \?, message = \?, message_fmt = \? WHERE pid = \? AND message_fmt = \?/, rows: [], changes: 0 });
+    const r = makeEnv(rules);
+    const res = await app.request('/api/posts/100', { method: 'PUT', headers: authed(r), body: JSON.stringify({ message: '编辑正文', doctype: 0 }) }, r.env as never);
+    expect((await jsonOf(res)).code).toBe(Code.VALIDATION_ERROR);
+    const cas = r.calls.find((c) => /UPDATE bbs_post SET doctype.*AND message_fmt = \?/.test(c.sql));
+    expect(cas).toBeTruthy();
+    expect(String(cas?.params[4])).toBe('<p>old</p>');
+    expect(r.calls.some((c) => /INSERT INTO bbs_attach/.test(c.sql))).toBe(false);
+  });
+
   it('编辑：非版主且主题已关闭 → 拒绝', async () => {
     const rules = baseRules();
     rules.find((x) => /FROM bbs_thread WHERE tid/.test(x.test.source))!.first = () => threadRow({ closed: 1 });
     rules.find((x) => /bbs_user WHERE uid/.test(x.test.source))!.first = () => ({ ...AUTHOR, gid: 101 });
-    rules.find((x) => /isfirst FROM bbs_post WHERE pid/.test(x.test.source))!.first = (p: readonly unknown[]) => ({ pid: Number(p[0]), tid: 9, uid: 1, isfirst: 0 });
+    rules.find((x) => /isfirst,message_fmt FROM bbs_post WHERE pid/.test(x.test.source))!.first = (p: readonly unknown[]) => ({ pid: Number(p[0]), tid: 9, uid: 1, isfirst: 0, message_fmt: '<p>old</p>' });
     const r = makeEnv(rules);
     const res = await app.request('/api/posts/100', { method: 'PUT', headers: authed(r), body: JSON.stringify({ message: '改', doctype: 0 }) }, r.env as never);
     expect((await jsonOf(res)).code).toBe(Code.NO_PERMISSION);
@@ -312,7 +327,7 @@ describe('内容写接口集成（T2-6 DoD）', () => {
 
   it('删除首帖：级联删主题 + forum threads-1 + 各作者 posts 回退', async () => {
     const rules = baseRules();
-    rules.find((x) => /SELECT pid,tid,uid,isfirst FROM bbs_post WHERE pid/.test(x.test.source))!.first = (p: readonly unknown[]) => ({ pid: Number(p[0]), tid: 9, uid: 1, isfirst: 1 });
+    rules.find((x) => /^SELECT pid,tid,uid,isfirst FROM bbs_post WHERE pid/.test(x.test.source))!.first = (p: readonly unknown[]) => ({ pid: Number(p[0]), tid: 9, uid: 1, isfirst: 1 });
     const r = makeEnv(rules);
     const res = await app.request('/api/posts/100', { method: 'DELETE', headers: authed(r) }, r.env as never);
     const body = await jsonOf(res);
@@ -338,7 +353,7 @@ describe('内容写接口集成（T2-6 DoD）', () => {
     const fmt = String(ins?.params[7] ?? '');
     expect(fmt).not.toContain('<script>'); // 写侧定稿已净化
     expect(fmt).toContain('hi');
-    expect(r.calls.length).toBeLessThanOrEqual(28); // 原 25 + forumlist L2 读 + runtime 原子 UPSERT 各 1
+    expect(r.calls.length).toBeLessThanOrEqual(32); // 原 25 + forumlist L2 读 + runtime UPSERT + A2 回帖频控 4 条
   });
 });
 

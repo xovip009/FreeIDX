@@ -2,6 +2,7 @@
 --
 -- 生成：pnpm --filter @freeidx/api db:schema:dump
 -- 校验：pnpm --filter @freeidx/api db:schema:check（CI 门禁，不一致即红）
+--       cd apps/api && node scripts/schema.mjs check-remote（部署后远端验收）
 --
 -- 来源：migrations/*.sql 全量应用后的本地 D1 库（sqlite_master 导出，无数据）
 -- 用途：唯一可读的终态事实源。migrations/ 保留为增量历史与升级路径，
@@ -11,9 +12,9 @@
 --   pnpm --filter @freeidx/api db:apply && pnpm --filter @freeidx/api db:schema:dump
 -- 并把 migrations/ 与 schema.sql 一起提交。
 --
--- 对象统计：36 表 / 79 索引
+-- 对象统计：55 表 / 107 索引
 
--- ===== 表（36）=====
+-- ===== 表（55）=====
 CREATE TABLE bbs_ad_slot (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   position TEXT NOT NULL DEFAULT '',
@@ -24,6 +25,32 @@ CREATE TABLE bbs_ad_slot (
   start_date INTEGER NOT NULL DEFAULT 0,
   end_date INTEGER NOT NULL DEFAULT 0,
   create_date INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE bbs_admin_action_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uid INTEGER NOT NULL DEFAULT 0,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '{}',
+  create_date INTEGER NOT NULL
+);
+
+CREATE TABLE bbs_ai_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uid INTEGER NOT NULL,
+  provider TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL DEFAULT '',
+  stream INTEGER NOT NULL DEFAULT 0,
+  ok INTEGER NOT NULL DEFAULT 0,
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  cost INTEGER NOT NULL DEFAULT 0,
+  ms INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  create_date INTEGER NOT NULL
 );
 
 CREATE TABLE bbs_announcement (
@@ -53,6 +80,21 @@ CREATE TABLE bbs_attach (
   rmbs INTEGER NOT NULL DEFAULT 0,
   isimage INTEGER NOT NULL DEFAULT 0,
   status INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE "bbs_backend_error" (
+  bucket INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  path TEXT NOT NULL DEFAULT '',
+  cnt INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (bucket, kind, path)
+);
+
+CREATE TABLE bbs_block (
+  uid INTEGER NOT NULL DEFAULT 0,
+  block_uid INTEGER NOT NULL DEFAULT 0,
+  create_date INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (uid, block_uid)
 );
 
 CREATE TABLE bbs_cache (
@@ -85,6 +127,45 @@ CREATE TABLE bbs_checkin (
   PRIMARY KEY (uid, day)
 );
 
+CREATE TABLE bbs_client_metric (
+  bucket INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  cnt INTEGER NOT NULL DEFAULT 0,
+  sum_ms INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (bucket, kind)
+);
+
+CREATE TABLE bbs_collection (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  intro TEXT NOT NULL DEFAULT '',
+  tids TEXT NOT NULL DEFAULT '[]',
+  sort INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  create_date INTEGER NOT NULL,
+  update_date INTEGER NOT NULL
+);
+
+CREATE TABLE bbs_config_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL,
+  target TEXT NOT NULL,
+  uid INTEGER NOT NULL DEFAULT 0,
+  action TEXT NOT NULL,
+  before TEXT NOT NULL DEFAULT '{}',
+  after TEXT NOT NULL DEFAULT '{}',
+  create_date INTEGER NOT NULL
+);
+
+CREATE TABLE bbs_edge_metric (
+  bucket TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  state TEXT NOT NULL,
+  cnt INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (bucket, kind, state)
+);
+
 CREATE TABLE bbs_email_code (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   email TEXT NOT NULL DEFAULT '',
@@ -98,7 +179,16 @@ CREATE TABLE bbs_email_code (
 CREATE TABLE bbs_favorite (
   uid INTEGER NOT NULL DEFAULT 0,
   tid INTEGER NOT NULL DEFAULT 0,
-  create_date INTEGER NOT NULL DEFAULT 0
+  create_date INTEGER NOT NULL DEFAULT 0,
+  group_id INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE bbs_favorite_group (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uid INTEGER NOT NULL DEFAULT 0,
+  name TEXT NOT NULL DEFAULT '',
+  create_date INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (uid, name)
 );
 
 CREATE TABLE bbs_follow (
@@ -243,7 +333,9 @@ CREATE TABLE bbs_notice (
   create_date INTEGER NOT NULL DEFAULT 0,
   isread INTEGER NOT NULL DEFAULT 0,
   type INTEGER NOT NULL DEFAULT 0,
-  message TEXT NOT NULL DEFAULT ''
+  message TEXT NOT NULL DEFAULT '',
+  cid INTEGER NOT NULL DEFAULT 0,
+  reply_to_nid INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE bbs_order (
@@ -273,7 +365,18 @@ CREATE TABLE bbs_paylist (
   type INTEGER NOT NULL DEFAULT 0,
   rate INTEGER NOT NULL DEFAULT 0,
   paytime INTEGER NOT NULL DEFAULT 0,
+  -- 原子性锚定列（项目增强）：batch 内插入随机串，后续扣款/入账语句以
+  -- EXISTS(... AND nonce=?) 守卫，确保「本请求的流水行已插入」才允许动余额
   nonce TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE bbs_pm_conversation (
+  cid INTEGER PRIMARY KEY AUTOINCREMENT,
+  uid_low INTEGER NOT NULL DEFAULT 0,
+  uid_high INTEGER NOT NULL DEFAULT 0,
+  last_nid INTEGER NOT NULL DEFAULT 0,
+  last_date INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (uid_low, uid_high)
 );
 
 CREATE TABLE bbs_point_log (
@@ -316,11 +419,53 @@ CREATE TABLE bbs_queue (
   PRIMARY KEY (queueid, v)
 );
 
+CREATE TABLE bbs_rate_counter (
+  bucket INTEGER NOT NULL,
+  scope TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  cnt INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (bucket, scope, subject)
+);
+
+CREATE TABLE bbs_report (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uid INTEGER NOT NULL DEFAULT 0,
+  tid INTEGER NOT NULL DEFAULT 0,
+  pid INTEGER NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL DEFAULT '',
+  status INTEGER NOT NULL DEFAULT 0,
+  handle_uid INTEGER NOT NULL DEFAULT 0,
+  handle_note TEXT NOT NULL DEFAULT '',
+  create_date INTEGER NOT NULL DEFAULT 0,
+  handle_date INTEGER NOT NULL DEFAULT 0,
+  fid INTEGER NOT NULL DEFAULT 0,
+  notify_status INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE bbs_runtime (
   k TEXT PRIMARY KEY,
   v INTEGER NOT NULL DEFAULT 0
 );
-DELETE FROM sqlite_sequence;
+
+CREATE TABLE bbs_sensitive_hit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  word TEXT NOT NULL DEFAULT '',
+  uid INTEGER NOT NULL DEFAULT 0,
+  scene TEXT NOT NULL DEFAULT '',
+  tid INTEGER NOT NULL DEFAULT 0,
+  create_date INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE bbs_sensitive_word (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  word TEXT NOT NULL,
+  level INTEGER NOT NULL DEFAULT 1,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  note TEXT NOT NULL DEFAULT '',
+  operator_uid INTEGER NOT NULL DEFAULT 0,
+  create_date INTEGER NOT NULL DEFAULT 0,
+  update_date INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE bbs_session (
   sid TEXT PRIMARY KEY,
@@ -331,6 +476,25 @@ CREATE TABLE bbs_session (
   useragent TEXT NOT NULL DEFAULT '',
   data TEXT NOT NULL DEFAULT '',
   last_date INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE bbs_slow_query (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ms INTEGER NOT NULL DEFAULT 0,
+  sql TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  create_date INTEGER NOT NULL
+);
+
+CREATE TABLE bbs_staff_role (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uid INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  fid INTEGER NOT NULL DEFAULT 0,
+  status INTEGER NOT NULL DEFAULT 1,
+  operator_uid INTEGER NOT NULL DEFAULT 0,
+  create_date INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (uid, role, fid)
 );
 
 CREATE TABLE bbs_table_day (
@@ -416,7 +580,8 @@ CREATE TABLE bbs_user (
   ban_until INTEGER NOT NULL DEFAULT 0,
   ban_reason TEXT NOT NULL DEFAULT '',
   ban_at INTEGER NOT NULL DEFAULT 0,
-  ban_by INTEGER NOT NULL DEFAULT 0
+  ban_by INTEGER NOT NULL DEFAULT 0,
+  nickname TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE bbs_user_ban (
@@ -431,6 +596,24 @@ CREATE TABLE bbs_user_ban (
   lifted_by INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE bbs_user_draft (
+  uid INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  target INTEGER NOT NULL DEFAULT 0,
+  payload TEXT NOT NULL DEFAULT '{}',
+  saved_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (uid, kind, target)
+);
+
+CREATE TABLE bbs_user_draft_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uid INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  target INTEGER NOT NULL DEFAULT 0,
+  payload TEXT NOT NULL DEFAULT '{}',
+  saved_at INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE bbs_user_pay (
   cid INTEGER PRIMARY KEY AUTOINCREMENT,
   uid INTEGER NOT NULL DEFAULT 0,
@@ -440,6 +623,7 @@ CREATE TABLE bbs_user_pay (
   credit_type INTEGER NOT NULL DEFAULT 1,
   code TEXT NOT NULL DEFAULT '',
   time INTEGER NOT NULL DEFAULT 0,
+  -- 原子性锚定列（项目增强）：同 bbs_paylist.nonce，兑换/转账等资金的守卫锚
   nonce TEXT NOT NULL DEFAULT ''
 );
 
@@ -451,6 +635,7 @@ CREATE TABLE bbs_v_apply (
   v_file TEXT NOT NULL DEFAULT '',
   status INTEGER NOT NULL DEFAULT 0,
   remark TEXT NOT NULL DEFAULT '',
+  -- 原子性锚定列（项目增强）：提交申请的扣费/置 0 语句以 EXISTS(... nonce=?) 守卫
   nonce TEXT NOT NULL DEFAULT ''
 );
 
@@ -467,7 +652,15 @@ CREATE TABLE bbs_vip_plan (
   gid INTEGER NOT NULL DEFAULT 0
 );
 
--- ===== 索引（79）=====
+CREATE TABLE bbs_visit_stat (
+  scope TEXT NOT NULL,
+  bucket TEXT NOT NULL,
+  pv INTEGER NOT NULL DEFAULT 0,
+  uv INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope, bucket)
+);
+
+-- ===== 索引（107）=====
 CREATE INDEX bbs_ad_slot_position ON bbs_ad_slot (position, enabled, sort);
 
 CREATE INDEX bbs_announcement_isshow ON bbs_announcement (isshow, aid);
@@ -624,4 +817,60 @@ CREATE INDEX bbs_v_apply_nonce ON bbs_v_apply (uid, nonce);
 
 CREATE INDEX bbs_v_apply_status ON bbs_v_apply (status, create_time);
 
+CREATE INDEX idx_admin_action_audit_action ON bbs_admin_action_audit(action, create_date DESC);
+
+CREATE INDEX idx_admin_action_audit_date ON bbs_admin_action_audit(create_date DESC);
+
+CREATE INDEX idx_ai_audit_date ON bbs_ai_audit (create_date);
+
+CREATE INDEX idx_ai_audit_uid ON bbs_ai_audit (uid, create_date);
+
+CREATE INDEX idx_backend_error_bucket ON bbs_backend_error(bucket DESC);
+
+CREATE INDEX idx_block_target ON bbs_block (block_uid);
+
 CREATE INDEX idx_card_redeemed_order ON bbs_card(redeemed_order_no);
+
+CREATE INDEX idx_client_metric_bucket ON bbs_client_metric(bucket DESC);
+
+CREATE INDEX idx_collection_enabled_sort ON bbs_collection(enabled, sort, id);
+
+CREATE UNIQUE INDEX idx_collection_slug ON bbs_collection(slug);
+
+CREATE INDEX idx_config_audit_scope_target ON bbs_config_audit(scope, target, create_date DESC);
+
+CREATE INDEX idx_fav_group_uid ON bbs_favorite_group(uid);
+
+CREATE INDEX idx_favorite_uid_group ON bbs_favorite(uid, group_id);
+
+CREATE INDEX idx_notice_cid ON bbs_notice(cid, nid);
+
+CREATE INDEX idx_pm_conv_high ON bbs_pm_conversation(uid_high, last_date DESC);
+
+CREATE INDEX idx_pm_conv_low ON bbs_pm_conversation(uid_low, last_date DESC);
+
+CREATE INDEX idx_rate_counter_bucket ON bbs_rate_counter(bucket DESC);
+
+CREATE INDEX idx_report_fid_status ON bbs_report (fid, status, create_date);
+
+CREATE INDEX idx_report_status_date ON bbs_report (status, create_date);
+
+CREATE INDEX idx_report_target ON bbs_report (tid, pid);
+
+CREATE INDEX idx_sensitive_hit_date ON bbs_sensitive_hit (create_date DESC);
+
+CREATE INDEX idx_sensitive_word_enabled ON bbs_sensitive_word (enabled, id);
+
+CREATE INDEX idx_slow_query_date ON bbs_slow_query (create_date);
+
+CREATE INDEX idx_staff_fid ON bbs_staff_role (fid, role, status);
+
+CREATE INDEX idx_staff_uid ON bbs_staff_role (uid, status);
+
+CREATE INDEX idx_user_draft_hist ON bbs_user_draft_history(uid, kind, target, saved_at DESC);
+
+CREATE INDEX idx_user_draft_uid_kind ON bbs_user_draft(uid, kind, saved_at DESC);
+
+CREATE UNIQUE INDEX uk_report_pending ON bbs_report (uid, tid, pid) WHERE status = 0;
+
+CREATE UNIQUE INDEX uk_sensitive_word ON bbs_sensitive_word (word);

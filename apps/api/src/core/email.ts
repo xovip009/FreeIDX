@@ -221,8 +221,8 @@ export async function getEmailProvider(env: Env, db: D1b, cache: Cache): Promise
 }
 
 /** 轮询指针自增（原子单语句；行不存在则初始化为 1），返回本次应使用的账号下标。
- *  注意：RR_KEY 为代码常量故直接内插字面量——D1 在 ON CONFLICT upsert 中混用 bind 参数会报
- *  "Wrong number of parameter bindings"（平台怪癖，CLI 字面量版验证正常）。 */
+ *  注意：RR_KEY 为代码常量，这条 RETURNING upsert 保留字面量内联（历史上曾遇到
+ *  "Wrong number of parameter bindings" 平台怪癖）；涉及后台配置的计数 key 一律走 ? 绑定。 */
 async function nextRoundRobin(db: D1b, n: number): Promise<number> {
   if (n <= 1) return 0;
   const r = await db
@@ -241,7 +241,7 @@ const CNT_PREFIX = 'ext:email:cnt:';
 
 /** 当日计数 key：`ext:email:cnt:{ymd}:{provider}:{from}`，UTC 日切（0 点整池计数清零）。
  *  provider+from 是账号身份：同一个发件地址配在两个服务商下是两个独立额度桶，互不影响。
- *  两者来自后台配置且仅用于代码内插字面量（见 D1 upsert bind 怪癖），净化为安全字符集防 SQL 注入。 */
+ *  两者来自后台配置，SQL 一律走 `?` 绑定；此处仍净化为安全字符集作纵深防御。 */
 function cntKey(provider: string, from: string): string {
   const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const safe = (v: string) => v.replace(/[^A-Za-z0-9@._+-]/g, '_').slice(0, 64);
@@ -261,8 +261,9 @@ async function readDailyCounts(db: D1b, accounts: MailAccount[]): Promise<Map<st
   const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   try {
     await db.prepare(`DELETE FROM bbs_kv WHERE k LIKE '${CNT_PREFIX}%' AND k < '${CNT_PREFIX}${ymd}'`).run();
-    const keys = accounts.filter((a) => a.dailyLimit > 0).map((a) => `'${cntKey(a.provider, a.from)}'`);
-    const r = await db.prepare<{ k: string; v: string }>(`SELECT k, v FROM bbs_kv WHERE k IN (${keys.join(',')})`).all();
+    const keys = accounts.filter((a) => a.dailyLimit > 0).map((a) => cntKey(a.provider, a.from));
+    const ph = keys.map(() => '?').join(',');
+    const r = await db.prepare<{ k: string; v: string }>(`SELECT k, v FROM bbs_kv WHERE k IN (${ph})`).bind(...keys).all();
     for (const row of r.results ?? []) map.set(row.k, Number(row.v) || 0);
   } catch (e) {
     console.warn(`[email] daily count read failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -283,10 +284,11 @@ async function tryReserveDailyCount(db: D1b, provider: string, from: string, lim
   if (!(limit > 0)) return true;
   const r = await db
     .prepare(
-      `INSERT INTO bbs_kv (k, v) VALUES ('${cntKey(provider, from)}', '1')
+      `INSERT INTO bbs_kv (k, v) VALUES (?, '1')
        ON CONFLICT(k) DO UPDATE SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT)
-       WHERE CAST(v AS INTEGER) < ${Math.floor(limit)}`,
+       WHERE CAST(v AS INTEGER) < ?`,
     )
+    .bind(cntKey(provider, from), Math.floor(limit))
     .run();
   return Number(r.meta?.changes ?? 0) > 0;
 }
@@ -296,8 +298,9 @@ async function releaseDailyCount(db: D1b, provider: string, from: string): Promi
   await db
     .prepare(
       `UPDATE bbs_kv SET v = CAST(CAST(v AS INTEGER) - 1 AS TEXT)
-       WHERE k = '${cntKey(provider, from)}' AND CAST(v AS INTEGER) > 0`,
+       WHERE k = ? AND CAST(v AS INTEGER) > 0`,
     )
+    .bind(cntKey(provider, from))
     .run();
 }
 

@@ -29,6 +29,30 @@ export function threadPreloadScript(): string {
 }
 
 /**
+ * 主题正文首图的 head 预载标签（LCP）。
+ *
+ * 背景：正文首图虽已在 core/fmt.ts 标了 eager + fetchpriority=high，但图片 URL 藏在
+ * `/api/threads/{tid}` 的响应体里 —— 浏览器要等 JS 执行、React 渲染出 <img> 才发起请求，
+ * 白丢一个 RTT。若能在 HTML 解析期就拿到首图地址，preload 可与入口 chunk 并行下载。
+ *
+ * 约束：壳 HTML 全站共用一条缓存（见 core/cache/edge.ts 的 shellKeyRequest），因此本标签
+ * 不能静态写进通用壳；改为「主题页壳按 tid 分键」（见 edge.ts）后由服务端按 tid 查正文写定稿。
+ *
+ * 口径必须与 fmt.ts 的 withSrcset 逐字一致，否则 preload 与 <img> 的 URL 不同 → 缓存不复用、白下载两遍。
+ * 取不到附件 aid（外部图 / 无图 / 已删）返回空串，页面行为与改动前完全一致。
+ */
+export function threadFirstImagePreload(fmt: string): string {
+  const m = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(fmt);
+  const src = m?.[1] ?? m?.[2] ?? m?.[3] ?? '';
+  const am = /\/api\/attachments\/(\d+)\/preview/.exec(src);
+  if (!am) return '';
+  const base = `/api/attachments/${am[1]}/preview`;
+  const srcset = `${base}?t=1 400w, ${base}?w=800 800w, ${base} 1600w`;
+  const sizes = '(max-width: 800px) 100vw, 800px';
+  return `<link rel="preload" as="image" href="${base}?w=800" imagesrcset="${srcset}" imagesizes="${sizes}" fetchpriority="high">`;
+}
+
+/**
  * 首页 / 版块页的列表数据预载。
  *
  * 与 `siteThreadsQuery`（首页、发现页共用）和 `ForumPage` 的 useQuery 逐字对齐：

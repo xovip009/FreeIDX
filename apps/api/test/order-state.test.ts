@@ -179,11 +179,29 @@ describe('fulfillOrder', () => {
     expect(log?.params).toContain('order:FI-TEST');
   });
 
-  it('已 fulfilled → 幂等，不续期不发放', async () => {
-    const { core, calls } = makeCore([GET_ORDER(OrderStatus.FULFILLED)]);
+  it('已 fulfilled 且 fulfilled_date>0 → 幂等，不续期不发放', async () => {
+    const { core, calls } = makeCore([
+      { test: /FROM bbs_order WHERE order_no = \?/, first: orderRow(OrderStatus.FULFILLED, { fulfilled_date: 1700000200 }) },
+    ]);
     const o = await fulfillOrder(core, 'FI-TEST', 1);
     expect(o.status).toBe(OrderStatus.FULFILLED);
     expect(calls.some((c) => /bbs_user/.test(c.sql))).toBe(false);
+  });
+
+  it('A1 对账补发：fulfilled 但 fulfilled_date=0 → 跳过翻转，只重放权益批次并写完成标记', async () => {
+    const { core, calls } = makeCore([
+      { test: /FROM bbs_order WHERE order_no = \?/, first: orderRow(OrderStatus.FULFILLED, { fulfilled_date: 0 }) },
+      FIND_PLAN,
+      UPDATE_VIP,
+      UPDATE_CREDITS,
+      INSERT_LOG,
+      { test: /UPDATE bbs_order SET fulfilled_date = \?/, rows: [], changes: 1 } as SqlRule,
+      DELETE_CACHE,
+    ]);
+    await fulfillOrder(core, 'FI-TEST', 1700000200);
+    expect(calls.some((c) => /UPDATE bbs_order SET status = \?/.test(c.sql))).toBe(false);
+    expect(calls.some((c) => /UPDATE bbs_user SET vip_expire_at/.test(c.sql))).toBe(true);
+    expect(calls.some((c) => /UPDATE bbs_order SET fulfilled_date = \?/.test(c.sql))).toBe(true);
   });
 
   it('并发/重复 paid 事件：状态翻转未命中(changes=0) → 不二次延长 VIP', async () => {
@@ -243,9 +261,9 @@ describe('会员挂组/到期回落（0004/0005：会员体系与用户组合一
 });
 
 describe('refundOrder / closeOrder', () => {
-  it('refund：paid→refunded 并回收积分/时长', async () => {
+  it('refund：fulfilled 且确实履约过 → 回收积分/时长', async () => {
     const { core, calls } = makeCore([
-      GET_ORDER(OrderStatus.PAID),
+      { test: /FROM bbs_order WHERE order_no = \?/, first: orderRow(OrderStatus.FULFILLED, { fulfilled_date: 1700000100 }) },
       UPDATE_ORDER,
       FIND_PLAN,
       UPDATE_VIP,
@@ -257,6 +275,22 @@ describe('refundOrder / closeOrder', () => {
     expect(o.uid).toBe(7);
     expect(calls.some((c) => /vip_expire_at = MAX\(0, vip_expire_at - \?\)/.test(c.sql))).toBe(true);
     expect(calls.some((c) => /INSERT INTO bbs_point_log/.test(c.sql))).toBe(true);
+  });
+
+  it('A2：paid 未履约单退款 → 只翻状态，不产生任何 bbs_user 扣减', async () => {
+    let reads = 0;
+    const { core, calls } = makeCore([
+      {
+        test: /FROM bbs_order WHERE order_no = \?/,
+        first: () => orderRow(reads++ === 0 ? OrderStatus.PAID : OrderStatus.REFUNDED),
+      },
+      UPDATE_ORDER,
+      FIND_PLAN,
+    ]);
+    const o = await refundOrder(core.db, 'FI-TEST', 1);
+    expect(o.status).toBe(OrderStatus.REFUNDED);
+    expect(calls.some((c) => /UPDATE bbs_user/.test(c.sql))).toBe(false);
+    expect(calls.some((c) => /INSERT INTO bbs_point_log/.test(c.sql))).toBe(false);
   });
   it('refund：fulfilled→refunded 合法', async () => {
     const { core } = makeCore([
@@ -274,7 +308,7 @@ describe('refundOrder / closeOrder', () => {
     const { core, calls } = makeCore([
       {
         test: /FROM bbs_order WHERE order_no = \?/,
-        first: orderRow(OrderStatus.FULFILLED, { plan_duration_days: 365, plan_credits: 100, plan_gid: 101 }),
+        first: orderRow(OrderStatus.FULFILLED, { plan_duration_days: 365, plan_credits: 100, plan_gid: 101, fulfilled_date: 1700000100 }),
       },
       UPDATE_ORDER,
       { test: /FROM bbs_vip_plan WHERE id = \?/, first: null }, // 计划已硬删
@@ -299,6 +333,7 @@ describe('refundOrder / closeOrder', () => {
       { test: /UPDATE bbs_order SET status = \?, fulfilled_date = \?/, rows: [], changes: 1 },
       UPDATE_VIP,
       { test: /UPDATE bbs_user SET gid = \?, vip_from_gid = CASE/, rows: [] },
+      { test: /UPDATE bbs_order SET fulfilled_date = \?/, rows: [], changes: 1 } as SqlRule,
       DELETE_CACHE,
       { test: /FROM bbs_vip_plan WHERE id = \?/, first: null },
     ]);

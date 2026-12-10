@@ -26,7 +26,10 @@ interface Paged<T> {
 export interface UserBrief {
   uid: number;
   gid: number;
+  /** 注册时确定的全局唯一标识，普通用户不可改 */
   username: string;
+  /** 可改显示名（0037）：空串时回落 username；旧 bootstrap 快照可能缺此字段 */
+  nickname?: string;
   /** avatar 时间戳，前端拼 R2 URL cache-buster */
   avatar: number;
 }
@@ -127,6 +130,24 @@ export interface SearchUserHit {
   avatar: number;
   /** 预设头像路径（avatar=0 且 avatar_auto 非 '0' 时下发） */
   avatar_auto?: string;
+}
+
+/** GET /api/tags 标签聚合项：标签名 + 已过审主题数（样式由前台按 light.tags 映射） */
+export interface TagItem {
+  name: string;
+  count: number;
+  style?: string;
+}
+
+/** GET /api/tags 响应体 */
+export interface TagListData {
+  list: TagItem[];
+}
+
+/** 帖子详情「同系列」导航项（按当前主题标签命中，排除自身） */
+export interface SeriesThreadItem {
+  tid: number;
+  subject: string;
 }
 
 /** 楼层「查看所有回复」条目（show_all_reply：quotepid 命中的直接回复 / head 为该楼层本身） */
@@ -247,6 +268,8 @@ export interface ThreadDetail {
   prev?: { tid: number; subject: string } | null;
   /** 同版块下一篇（tid 更大者；无则 null 或不下发） */
   next?: { tid: number; subject: string } | null;
+  /** C3 同系列导航：按当前主题标签命中、可读且已过审的其他主题（最多 5 条） */
+  series?: SeriesThreadItem[];
 }
 
 /** 收藏者：GET /api/threads/:tid/favoriters */
@@ -287,6 +310,8 @@ export interface BootstrapPayload {
         avatar_auto?: string;
         /** 主页背景预设编号（'0'=默认 bg-0.png） */
         bgimg?: string;
+        /** staff_role 授权的版块 fid（0=全站）；非 gid=1 用户据此显示版务批量条 */
+        modFids?: number[];
       })
     | null;
   /** 扩展插件经 bootstrap:contribute 注入（§12 契约 ⑦），如 ads 配置 */
@@ -410,6 +435,8 @@ export interface RegisterReq {
   password: string;
   emailCode?: string;
   turnstileToken?: string;
+  /** A3 前端按明文判定的强度分数（0-3），后端要求 >=1；防绕过前端直接调 API 用弱口令 */
+  passwordScore?: number;
 }
 
 export interface LoginReq {
@@ -447,6 +474,8 @@ export interface ModThreadsReq {
   tids: number[];
   action: 'top' | 'untop' | 'close' | 'delete' | 'move' | 'digest';
   value?: number; // top/digest 级别或 move 目标 fid
+  /** 前台版务页传入当前所在版块：后端跳过不属于该版块的 tid，阻断选中态跨页/跨版块残留导致的批量误操作。全局后台不传。 */
+  expectFid?: number;
 }
 
 export type { UserPerm };

@@ -9,7 +9,7 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router';
-import type { ThreadListItem } from '@freeidx/shared';
+import { forumIconOf, type ThreadListItem } from '@freeidx/shared';
 import {
   fetchLatestComments,
   fmtDate,
@@ -27,6 +27,7 @@ import { Icon, type IconName } from '../../../components/icons';
 import { CardTitle, SidePanel } from '../../../components/ui';
 import { RankNo } from '../../../components/rank';
 import { siteThreadsQuery } from '../../../lib/queries';
+import { themedAsset } from '../../../lib/asset-url';
 import { useContentLangFilter } from '../../../store/contentLang';
 import { NotFoundPage } from './NotFoundPage';
 
@@ -168,13 +169,13 @@ export function DiscoveryPage() {
 
       {/* 三列聚合卡（新鲜发布 / 最新讨论 / 互动评论；行=头像+标题/评论+时间） */}
       <div className="mb-1 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        <AggCard title={t('fresh_publish')} bg="/theme-light/itemBg3.webp">
+        <AggCard title={t('fresh_publish')} bg={themedAsset('/theme-light/itemBg3.webp')}>
           {latestList.length === 0 ? <AggEmpty text={t('no_content')} /> : latestList.map((th) => <AggThreadRow key={th.tid} th={th} />)}
         </AggCard>
-        <AggCard title={t('latest_discussion')} bg="/theme-light/itemBg1.webp">
+        <AggCard title={t('latest_discussion')} bg={themedAsset('/theme-light/itemBg1.webp')}>
           {repliedList.length === 0 ? <AggEmpty text={t('no_content')} /> : repliedList.map((th) => <AggThreadRow key={th.tid} th={th} />)}
         </AggCard>
-        <AggCard title={t('hot_comments')} bg="/theme-light/itemBg4.jpg">
+        <AggCard title={t('hot_comments')} bg={themedAsset('/theme-light/itemBg4.jpg')}>
           {commentList.length === 0 ? <AggEmpty text={t('no_content')} /> : commentList.map((it) => <AggCommentRow key={it.pid} it={it} />)}
         </AggCard>
       </div>
@@ -194,10 +195,10 @@ export function DiscoveryPage() {
                   <section key={f.fid} className="discovery-forum rounded-[5px] bg-card p-3">
                     <div className="flex items-start gap-3">
                       {f.iconUrl ? (
-                        <img src={f.iconUrl} alt="" className="size-14 shrink-0 rounded-full object-contain" />
+                        <img loading="lazy" decoding="async" src={f.iconUrl} alt="" className="size-14 shrink-0 rounded-full object-contain" />
                       ) : (
                         <span className="grid size-14 shrink-0 place-items-center rounded-full bg-lt-soft">
-                          <Icon name="folder" className="size-6 text-zh-grey" />
+                          <Icon name={forumIconOf(fname(f))} className="size-6 text-zh-grey" />
                         </span>
                       )}
                       <div className="min-w-0 flex-1">
@@ -265,10 +266,10 @@ export function DiscoveryPage() {
                 <li key={f.fid} className="zh-rank-row flex items-center gap-2">
                   <Link to={`/forum/${f.fid}`} className="flex min-w-0 flex-1 items-center gap-2">
                     {f.iconUrl ? (
-                      <img src={f.iconUrl} alt="" className="size-6 shrink-0 rounded-full object-contain" />
+                      <img loading="lazy" decoding="async" src={f.iconUrl} alt="" className="size-6 shrink-0 rounded-full object-contain" />
                     ) : (
                       <span className="grid size-6 shrink-0 place-items-center rounded-full bg-lt-soft">
-                        <Icon name="folder" className="size-3.5 text-zh-grey" />
+                        <Icon name={forumIconOf(fname(f))} className="size-3.5 text-zh-grey" />
                       </span>
                     )}
                     <span className="min-w-0 truncate text-xs text-foreground">{fname(f)}</span>

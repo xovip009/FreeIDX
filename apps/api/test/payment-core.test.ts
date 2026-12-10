@@ -277,6 +277,30 @@ describe('reconcilePending（掉单对账 cron 编排）', () => {
     expect(calls.some((c) => /UPDATE bbs_order SET provider_ref/.test(c.sql))).toBe(true);
   });
 
+  it('A1 补发：fulfilled 但 fulfilled_date=0 → 对账重放权益批次，计入 recovered', async () => {
+    const listRule: SqlRule = {
+      test: /FROM bbs_order\s+WHERE status IN/,
+      rows: [{ order_no: 'FI1', uid: 7, plan_id: 3, amount_cents: 1900, currency: 'CNY', status: 'fulfilled', provider: 'stripe', provider_ref: 'REF-1', created_date: 1, paid_date: 1, fulfilled_date: 0 }],
+    };
+    let reads = 0;
+    const orderSeq: SqlRule = {
+      test: /FROM bbs_order WHERE order_no = \?/,
+      first: () => ({ order_no: 'FI1', uid: 7, plan_id: 3, amount_cents: 1900, currency: 'CNY', status: 'fulfilled', provider: 'stripe', provider_ref: 'REF-1', created_date: 1, paid_date: 1, fulfilled_date: reads++ === 0 ? 0 : 1700003600 }),
+    };
+    const { core, calls } = makeCore([
+      EXT_STATE({ stripe: { installed: 1, enable: 1 } }),
+      listRule, orderSeq,
+      { test: /FROM bbs_vip_plan WHERE id/, first: { id: 3, name: 'Y', duration_days: 30, price_cents: 1900, currency: 'CNY', perks: '{}', enabled: 1, sort: 0 } },
+      { test: /UPDATE bbs_user SET vip_expire_at/, rows: [] },
+      { test: /UPDATE bbs_order SET fulfilled_date/, rows: [], changes: 1 },
+      { test: /DELETE FROM bbs_cache/, rows: [] },
+    ]);
+    const report = await reconcilePending(core, undefined, 1700003600);
+    expect(report).toMatchObject({ scanned: 1, recovered: 1 });
+    expect(calls.some((c) => /UPDATE bbs_user SET vip_expire_at/.test(c.sql))).toBe(true);
+    expect(calls.some((c) => /UPDATE bbs_order SET status = \?/.test(c.sql))).toBe(false);
+  });
+
   it('queryOrder=failed → 关单，计入 failed', async () => {
     registerProvider(mockProvider('stripe', { query: 'failed' }), { installed: 1, enable: 1 });
     const listRule: SqlRule = {

@@ -9,6 +9,7 @@ import { Hono } from 'hono';
 import {
   SITE_DESC_MAX,
   clipText,
+  extractRichResults,
   forumNameOf,
   localizedSetting,
   normForumNameI18n,
@@ -23,7 +24,7 @@ import {
 import type { D1b } from '../../core/db';
 import type { Cache } from '../../core/cache';
 import { BOT_HTML_TTL, SHARED_UA, edgeLookup, edgeStore, isPersonalRequest, maybeCtx } from '../../core/cache/edge';
-import { loadSetting } from '../../core/loaders';
+import { loadForumlist, loadSetting } from '../../core/loaders';
 import { createApiT } from '../../core/i18n';
 import { getExtensions } from '../../core/extensions';
 import { escAttr, iconLinkTags } from '../../core/fmt';
@@ -36,7 +37,7 @@ import type { Env } from '../../types/env';
 type ReadEnv = { Bindings: Env; Variables: { db: D1b; cache: Cache; runlevel: number } };
 
 /** 核心 robots 基线（含 serach-* 历史拼写兼容存量规则）+ 新路径 */
-export const CORE_ROBOTS_BASE = ['User-agent: *', 'Disallow: /admin', 'Disallow: /user-*', 'Disallow: /serach-*'];
+export const CORE_ROBOTS_BASE = ['User-agent: *', 'Disallow: /admin', 'Disallow: /user-*', 'Disallow: /serach-*', 'Disallow: /api/stats/', 'Disallow: /api/admin/'];
 
 /** robots.txt 边缘缓存 TTL（与响应头 max-age 一致：爬虫本就按该值缓存，边缘层只是把这句承诺落到实处） */
 const ROBOTS_TTL = 3600;
@@ -113,6 +114,10 @@ export function newPageMeta(
       return { ...base, title: withSiteName(entity?.seoTitle ?? site.sitename), description: siteDesc };
     case 'user':
       return { ...base, title: site.sitename, description: siteDesc, noindex: true };
+    case 'tag':
+      return { ...base, title: withSiteName(entity?.seoTitle || siteTitle), description: siteDesc };
+    case 'collection':
+      return { ...base, title: withSiteName(entity?.seoTitle || siteTitle), description: siteDesc };
     default:
       return { ...base, title: siteTitle, description: siteDesc };
   }
@@ -152,7 +157,7 @@ interface FallbackData {
 
 /** 各页面类型的最小语义 HTML（无 JS 可提取：h1/文章/链接/时间齐备） */
 async function buildFallback(
-  route: { kind: 'index' | 'forum' | 'thread' | 'user'; id?: number; page?: number },
+  route: { kind: 'index' | 'forum' | 'thread' | 'user' | 'tag' | 'collection'; id?: number; page?: number; slug?: string },
   c: { get: (k: string) => unknown; env: Env; req: { url: string } },
 ): Promise<FallbackData | null> {
   const db = c.get('db') as D1b;
@@ -167,6 +172,7 @@ async function buildFallback(
     const tid = route.id;
     const th = await db
       .prepare<{
+        fid: number;
         subject: string;
         username: string;
         create_date: number;
@@ -174,10 +180,11 @@ async function buildFallback(
         ok: number;
         content_buy: number;
       }>(
-        'SELECT subject,username,create_date,posts,ok,content_buy FROM bbs_thread WHERE tid = ?',
+        'SELECT fid,subject,username,create_date,posts,ok,content_buy FROM bbs_thread WHERE tid = ?',
       )
       .bind(tid)
       .first<{
+        fid: number;
         subject: string;
         username: string;
         create_date: number;
@@ -191,16 +198,21 @@ async function buildFallback(
       .prepare<{ message_fmt: string }>('SELECT message_fmt FROM bbs_post WHERE tid = ? ORDER BY pid ASC LIMIT 1')
       .bind(tid)
       .first<{ message_fmt: string }>();
-    const meta = newPageMeta('thread', rt, setting, { tid, seoTitle: th.subject, lastDate: th.create_date });
+    // B4：面包屑第二级取版块名（站点语言取词，与生成侧 generate.ts 同口径）
+    const forumlist = await loadForumlist(cache, db);
+    const f = forumlist[Number(th.fid)];
+    const forumName = f ? forumNameOf(f.name, normForumNameI18n(f.name_i18n), setting.lang) : '';
+    // C1：在脱敏后的正文上提取 FAQ/HowTo，避免付费段进入结构化数据（与 generate.ts 同口径）
+    const contentHtml = Number(th.content_buy) > 0
+      ? redactPaidBlocks(first?.message_fmt ?? '')
+      : stripPaidMarkers(first?.message_fmt ?? '');
+    const rich = extractRichResults(contentHtml);
+    const meta = newPageMeta('thread', rt, setting, { tid, seoTitle: th.subject, lastDate: th.create_date, username: th.username, posts: th.posts, forumName, faq: rich.faq, howTo: rich.howTo });
     const body =
       `<main><article><h1>${escAttr(th.subject)}</h1>` +
       `<p>${escAttr(t('seo.author', { name: th.username }))} · <time datetime="${new Date(th.create_date * 1000).toISOString()}">` +
       `${new Date(th.create_date * 1000).toISOString().slice(0, 10)}</time> · ${escAttr(t('seo.replies', { n: th.posts }))}</p>` +
-      `<div>${
-        Number(th.content_buy) > 0
-          ? redactPaidBlocks(first?.message_fmt ?? '')
-          : stripPaidMarkers(first?.message_fmt ?? '')
-      }</div></article>` +
+      `<div>${contentHtml}</div></article>` +
       `<p><a href="${escAttr(rt.replace(/\/thread\/\d+/, `/thread/${tid}/p/2`))}">${escAttr(t('seo.nextPage'))}</a></p></main>`;
     return { meta, body };
   }
@@ -235,7 +247,7 @@ async function buildFallback(
       )
       .bind(fid)
       .all();
-    const meta = newPageMeta('forum', rt, setting, { fid, seoTitle, seoKeywords });
+    const meta = newPageMeta('forum', rt, setting, { fid, seoTitle, seoKeywords, forumName });
     /* 版块简介（0028 多语言）优先作本页 description：版块页各自有简介时不该全部复用站点描述。
        简介允许 HTML，进 meta 属性前必须脱标签并限长，否则 content 里会出现 `&lt;br&gt;` 字面量。 */
     const briefText = clipText(plainText(forumBrief), SITE_DESC_MAX);
@@ -259,9 +271,59 @@ async function buildFallback(
       )
       .bind(uid)
       .all();
-    const meta = newPageMeta('user', rt, setting, { uid });
+    const meta = newPageMeta('user', rt, setting, { uid, username: u.username });
     const list = rows.results.map((t) => `<li><a href="/thread/${t.tid}">${escAttr(t.subject)}</a></li>`).join('');
     return { meta, body: `<main><h1>${escAttr(u.username)}</h1><ul>${list}</ul></main>` };
+  }
+
+  /* A 标签聚合页：按已过审主题的反规范化 tags 列精确匹配（与 thread 列表接口同口径）。
+   * 只取游客可读版块之外的可见性由 ok=1 保底；tags 为逗号分隔列，instr 参数化命中，无注入面。 */
+  if (route.kind === 'tag' && route.slug) {
+    const tag = route.slug;
+    const rows = await db
+      .prepare<{ tid: number; subject: string }>(
+        'SELECT tid,subject FROM bbs_thread WHERE ok = 1 AND instr(\',\'||tags||\',\', ?) > 0 ORDER BY last_date DESC LIMIT 50',
+      )
+      .bind(`,${tag},`)
+      .all();
+    if (!rows.results.length) return null; // 空标签页不给预渲染，回落 SPA 壳
+    const meta = newPageMeta('tag', rt, setting, { seoTitle: tag, items: rows.results.map((r) => ({ tid: Number(r.tid), subject: String(r.subject) })) });
+    const list = rows.results.map((r) => `<li><a href="/thread/${r.tid}">${escAttr(r.subject)}</a></li>`).join('');
+    return { meta, body: `<main><h1>${escAttr(tag)}</h1><ul>${list}</ul></main>` };
+  }
+
+  /* A 内容合集页：仅已启用合集参与预渲染，slug 与公开 API 同口径；tids 为 JSON 数组文本。 */
+  if (route.kind === 'collection' && route.slug) {
+    const row = await db
+      .prepare<{ name: string; intro: string; tids: string }>(
+        'SELECT name,intro,tids FROM bbs_collection WHERE slug = ? AND enabled = 1',
+      )
+      .bind(route.slug)
+      .first<{ name: string; intro: string; tids: string }>();
+    if (!row) return null;
+    let tids: number[] = [];
+    try {
+      const parsed: unknown = JSON.parse(row.tids || '[]');
+      if (Array.isArray(parsed)) tids = [...new Set(parsed.map((x) => Math.trunc(Number(x))).filter((n) => n > 0))].slice(0, 200);
+    } catch { /* 畸形 JSON 视作空合集 */ }
+    // 单条 IN 查询取回全部主题（避免 N+1 打爆爬虫路径的 D1 子请求预算）
+    const threads: { tid: number; subject: string }[] = tids.length
+      ? (
+          await db
+            .prepare<{ tid: number; subject: string }>(
+              `SELECT tid,subject FROM bbs_thread WHERE ok = 1 AND tid IN (${tids.map(() => '?').join(',')})`,
+            )
+            .bind(...tids)
+            .all()
+        ).results
+      : [];
+    const meta = newPageMeta('collection', rt, setting, { seoTitle: row.name, items: threads.map((th) => ({ tid: Number(th.tid), subject: String(th.subject) })) });
+    if (row.intro) meta.description = clipText(plainText(row.intro), SITE_DESC_MAX);
+    const list = threads.map((th) => `<li><a href="/thread/${th.tid}">${escAttr(th.subject)}</a></li>`).join('');
+    return {
+      meta,
+      body: `<main><h1>${escAttr(row.name)}</h1><p>${escAttr(plainText(row.intro))}</p><ul>${list}</ul></main>`,
+    };
   }
 
   // index

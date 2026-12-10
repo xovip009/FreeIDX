@@ -28,6 +28,8 @@ const theme: ThemeModule = {
     paylist: lazyPage(() => import('./pages/PaylistPage').then((m) => ({ default: m.PaylistPage }))),
     compose: lazyPage(() => import('./pages/ComposePage').then((m) => ({ default: m.ComposePage }))),
     search: lazyPage(() => import('./pages/SearchPage').then((m) => ({ default: m.SearchPage }))),
+    collection: lazyPage(() => import('./pages/CollectionPage').then((m) => ({ default: m.CollectionPage }))),
+    tags: lazyPage(() => import('./pages/TagsPage').then((m) => ({ default: m.TagsPage }))),
     discovery: lazyPage(() => import('./pages/DiscoveryPage').then((m) => ({ default: m.DiscoveryPage }))),
     rank: lazyPage(() => import('./pages/RankListPage').then((m) => ({ default: m.RankListPage }))),
     mod: lazyPage(() => import('./pages/ModPage').then((m) => ({ default: m.ModPage }))),

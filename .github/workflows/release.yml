@@ -40,6 +40,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           if [ -z "$(git status --porcelain .github/releases apps/web/package.json apps/api/package.json packages/shared/package.json)" ]; then
             echo "发布记录没有变化，跳过提交"
             exit 0
@@ -56,6 +57,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG 已存在，跳过创建"
             exit 0

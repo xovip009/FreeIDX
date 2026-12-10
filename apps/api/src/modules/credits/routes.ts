@@ -19,8 +19,11 @@ import { AppError, ok } from '../../middleware/envelope';
 import type { D1b, Stmt } from '../../core/db';
 import type { Cache } from '../../core/cache';
 import { creditTypeCol, creditTypeLabel, loadCreditsRules, upgradeGroupByCredits } from '../../core/points';
+import { evaluateBadges } from '../../core/badges';
 import { API_MESSAGES, type ApiT } from '../../core/i18n';
-import { loadForumlist, loadGrouplist, loadViewer, makeAccessCtx } from '../../core/loaders';
+import { loadForumlist, loadGrouplist, loadViewer, makeAccessCtx, reqIp } from '../../core/loaders';
+import { ipToLong } from '../../core/auth/session';
+import { ACTION_LIMITS, actionRateAllow } from '../../core/rate-limit';
 import { forumAccessMod, threadListAccessFilter } from '../../core/access';
 import { toListItem } from '../my/routes';
 import { hasSeeCheck } from '../../core/check';
@@ -30,6 +33,7 @@ import { core, intParam, readJson, totalPageOf, type ReadEnv } from '../shared';
 
 type Ctx = Context<ReadEnv>;
 const now = () => Math.floor(Date.now() / 1000);
+const ipLongOf = (c: Ctx): number => ipToLong(reqIp(c));
 const PAGE_SIZE = 20;
 
 /** 积分变动类型/状态文案走词条库（pay.type.N / pay.status.N），按站点语言取词 */
@@ -59,6 +63,10 @@ async function payThread(c: Ctx): Promise<Response> {
   const tid = intParam(c.req.param('tid'));
   const v = await loadViewer(cache, db, c);
   if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLoginEx'));
+  // F1：付费购买分钟闸（uid + IP）。已购直返不占额，放在查询之前避免脚本高频查库。
+  if (!(await actionRateAllow(db, 'transfer', v.uid, ipLongOf(c), ACTION_LIMITS.transfer))) {
+    throw new AppError(Code.RATE_LIMITED, t('write.tooFast'));
+  }
 
   const thread = await db
     .prepare<{ tid: number; uid: number; subject: string; content_buy: number; content_buy_type: number }>(
@@ -81,6 +89,14 @@ async function payThread(c: Ctx): Promise<Response> {
   // 会给免费主题写入「已购/付费成功」记录，污染购买清单与后台消费统计）。
   if (price <= 0) throw new AppError(Code.VALIDATION_ERROR, t('credits.threadNotPaid'));
   const authorUid = Number(thread.uid);
+  // 作者缺失（uid<=0，脏数据/作者已真删）时 incomeGuard 为空串：买家扣款会生效而无人入账 → 积分凭空消失。
+  // 直接拒绝成交，不产生锚行/任何流水；沿用主题不存在的错误码，不给买家「付费成功」假象。
+  if (authorUid <= 0) throw new AppError(Code.NOT_FOUND, t('common.threadNotFound'));
+  /**
+   * 自购口径（authorUid === v.uid，原行为保留）：锚行、买家扣款与作者入账同批执行，净额为 0，
+   * 且 authorUid !== v.uid 守卫使 income 流水不产生，避免「自己给自己发收入」的语义冲突。
+   * 消除的是「作者不存在」这一侧，而不改变自购的既有净值。
+   */
   const ts = now();
   const nonce = nonceOf();
   const anchor = 'EXISTS (SELECT 1 FROM bbs_paylist WHERE uid = ? AND nonce = ?)';
@@ -244,11 +260,17 @@ async function myCredits(c: Ctx): Promise<Response> {
   const v = await loadViewer(cache, db, c);
   if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
   const u = await db
-    .prepare<{ uid: number; username: string; avatar: number; gid: number; credits: number; golds: number; rmbs: number }>(
-      'SELECT uid,username,avatar,gid,credits,golds,rmbs FROM bbs_user WHERE uid = ?',
+    .prepare<{
+      uid: number; username: string; avatar: number; gid: number; credits: number; golds: number; rmbs: number;
+      threads: number; posts: number; logins: number; checkin_days: number;
+    }>(
+      'SELECT uid,username,avatar,gid,credits,golds,rmbs,threads,posts,logins,(SELECT COUNT(*) FROM bbs_checkin WHERE uid = bbs_user.uid) AS checkin_days FROM bbs_user WHERE uid = ?',
     )
     .bind(v.uid)
-    .first<{ uid: number; username: string; avatar: number; gid: number; credits: number; golds: number; rmbs: number }>();
+    .first<{
+      uid: number; username: string; avatar: number; gid: number; credits: number; golds: number; rmbs: number;
+      threads: number; posts: number; logins: number; checkin_days: number;
+    }>();
   if (!u) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
 
   const grouplist = await loadGrouplist(cache, db);
@@ -284,6 +306,13 @@ async function myCredits(c: Ctx): Promise<Response> {
       golds: Number(u.golds),
       rmbs: Number(u.rmbs),
       progress,
+      badges: evaluateBadges({
+        threads: Number(u.threads),
+        posts: Number(u.posts),
+        credits: Number(u.credits),
+        logins: Number(u.logins),
+        checkinDays: Number(u.checkin_days),
+      }),
       trade: {
         convertExchange: Number(rules.convert_exchange) === 1,
         exchangeN: Number(rules.exchange_n),
@@ -303,6 +332,10 @@ async function exchange(c: Ctx): Promise<Response> {
   const { db, cache } = core0;
   const v = await loadViewer(cache, db, c);
   if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  // F1：兑换分钟闸（uid + IP），与下方 10 分钟业务闸叠加，挡脚本高频试探。
+  if (!(await actionRateAllow(db, 'exchange', v.uid, ipLongOf(c), ACTION_LIMITS.exchange))) {
+    throw new AppError(Code.RATE_LIMITED, t('write.tooFast'));
+  }
   const b = await readJson<{ op?: string; e_rmb?: number | string; e_golds_c?: number | string }>(c);
   const op = String(b.op ?? '');
   const rules = await loadCreditsRules(cache, db);
@@ -420,6 +453,10 @@ async function transfer(c: Ctx): Promise<Response> {
   const { db, cache } = core0;
   const v = await loadViewer(cache, db, c);
   if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  // F1：转账分钟闸（uid + IP）。nonce+CAS 防重复扣款，本闸防高频骚扰/试探。
+  if (!(await actionRateAllow(db, 'transfer', v.uid, ipLongOf(c), ACTION_LIMITS.transfer))) {
+    throw new AppError(Code.RATE_LIMITED, t('write.tooFast'));
+  }
   const b = await readJson<{ username?: string; num?: number | string; creditType?: number | string }>(c);
   const num = Math.floor(Number(b.num ?? 0));
   if (!Number.isFinite(num) || num <= 0) throw new AppError(Code.VALIDATION_ERROR, t('common.invalidPositive'));

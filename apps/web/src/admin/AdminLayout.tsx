@@ -56,13 +56,15 @@ const MENU: MenuGroup[] = [
       { key: 'forum', to: '/admin/forums', label: { textKey: 'admin_menu_forum_create', fallback: 'Create Forum' }, icon: 'folder', prefixes: ['/admin/forums'] },
       { key: 'thread', to: '/admin/threads', label: { textKey: 'admin_menu_thread_list', fallback: 'Thread List' }, icon: 'message', prefixes: ['/admin/threads'] },
       /* 「内容审核」后台：8 档同页切换（待审/未过审 主题·回帖·用户 + 回收站 + 设置） */
-      { key: 'check', to: '/admin/check', label: { textKey: 'admin_menu_content_check', fallback: 'Content Review' }, icon: 'shield', prefixes: ['/admin/check'] },
+      { key: 'check', to: '/admin/check', label: { textKey: 'admin_menu_content_check', fallback: 'Content Review' }, icon: 'shield', prefixes: ['/admin/check', '/admin/workbench'] },
+      /* C3 内容合集 / 专题：把若干主题聚合为专题页 */
+      { key: 'collection', to: '/admin/collections', label: { textKey: 'admin_collection_title', fallback: 'Collections' }, icon: 'folder', prefixes: ['/admin/collections'] },
     ],
   },
   {
     label: { textKey: 'admin_menu_user', fallback: 'User' },
     items: [
-      { key: 'user', to: '/admin/users', label: { textKey: 'admin_menu_user_manage', fallback: 'User Management' }, icon: 'user', prefixes: ['/admin/users', '/admin/banned', '/admin/groups'] },
+      { key: 'user', to: '/admin/users', label: { textKey: 'admin_menu_user_manage', fallback: 'User Management' }, icon: 'user', prefixes: ['/admin/users', '/admin/banned', '/admin/groups', '/admin/staff'] },
       /* 「加V认证」后台（待审核/已通过/手动加V/收费设置四档同页切换）；
          icon 取 star（加V/认证徽章语义，shield 已被「内容审核」占用） */
       { key: 'v', to: '/admin/v', label: { textKey: 'admin_menu_v_verify', fallback: 'V Verification' }, icon: 'star', prefixes: ['/admin/v'] },
@@ -82,7 +84,7 @@ const MENU: MenuGroup[] = [
       /* 「主题管理」：内置完整主题的启用/切换（主题清单由前端构建期自动发现，见 lib/theme/registry） */
       { key: 'theme', to: '/admin/themes', label: { textKey: 'admin_menu_theme', fallback: 'Theme Management' }, icon: 'image', prefixes: ['/admin/themes'] },
       { key: 'plugin', to: '/admin/extensions', label: { textKey: 'admin_menu_plugin', fallback: 'Plugin Center' }, icon: 'plug', prefixes: ['/admin/extensions'] },
-      { key: 'other', to: '/admin/other', label: { textKey: 'admin_menu_other', fallback: 'Maintenance' }, icon: 'wrench', prefixes: ['/admin/other', '/admin/maintenance', '/admin/modlogs'] },
+      { key: 'other', to: '/admin/other', label: { textKey: 'admin_menu_other', fallback: 'Maintenance' }, icon: 'wrench', prefixes: ['/admin/other', '/admin/maintenance', '/admin/modlogs', '/admin/slow-queries', '/admin/export', '/admin/moderation', '/admin/stats', '/admin/perf', '/admin/config-search', '/admin/config-audit', '/admin/ai/audit'] },
       /* 「版本更新」菜单项：发布索引托管在仓库 .github/releases，页内直读 GitHub raw */
       { key: 'update', to: '/admin/update', label: { textKey: 'admin_menu_about', fallback: 'Version Updates' }, icon: 'tag', prefixes: ['/admin/update'] },
     ],
@@ -254,7 +256,7 @@ export function AdminLayout() {
                   {t('login', '登录')}
                 </Link>
               </Card>
-            ) : Number(me.gid) !== GroupId.ADMIN ? (
+            ) : Number(me.gid) !== GroupId.ADMIN && !me.hasAdminRole ? (
               <Card title={t('admin_index_page', '后台')}>
                 <ErrorState error={new Error(t('no_privilege', '当前账号不是管理员，无法进入后台'))} />
               </Card>

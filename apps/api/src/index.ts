@@ -14,7 +14,7 @@ import { runlevel } from './middleware/runlevel';
 import { csrf } from './middleware/csrf';
 import { securityHeaders } from './middleware/security';
 import { banGuard } from './middleware/ban';
-import { adminGuard } from './middleware/admin';
+import { adminActionAudit, adminGuard } from './middleware/admin';
 import { canonicalHostRedirect } from './middleware/canonical-host';
 import { requestOrigin } from './core/site';
 import { handleScheduled } from './core/cron';
@@ -23,7 +23,7 @@ import { classifyUserAgent, matchRegisteredPath } from './core/crawler';
 import { prerender, seoCoreRoutes } from './modules/seo/core';
 import { loadSetting } from './core/loaders';
 import { loadPreloadMap, shellPreloadTags } from './core/preload-map';
-import { listPreloadScript, threadPreloadScript } from './core/shell-preload';
+import { listPreloadScript, threadFirstImagePreload, threadPreloadScript } from './core/shell-preload';
 import { loadThemeId } from './core/theme';
 import { escAttr, iconLinkTags } from './core/fmt';
 import { acceptLangOf, createApiT, t0, type ApiT } from './core/i18n';
@@ -34,7 +34,21 @@ import { authRoutes } from './modules/auth/routes';
 import { writeRoutes } from './modules/write/routes';
 import { attachRoutes } from './modules/attach/routes';
 import { myRoutes } from './modules/my/routes';
+import { myExportRoutes } from './modules/my/export';
+import { moderationRoutes } from './modules/moderation/routes';
+import { statsRoutes } from './modules/stats/routes';
+import { adminConfigRoutes } from './modules/admincfg/routes';
+import { collectionRoutes } from './modules/collection/routes';
+import { draftRoutes } from './modules/draft/routes';
+import { telemetryRoutes } from './modules/telemetry/routes';
+import { diagRoutes } from './modules/diag/routes';
+import { growthRoutes } from './modules/growth/routes';
+import { sensitiveWordsRoutes } from './modules/moderation/words';
+import { staffRoutes } from './modules/admin/staff';
+import { workbenchRoutes } from './modules/admin/workbench';
+import { errorMetricsRoutes } from './modules/error-metrics/routes';
 import { noticeRoutes } from './modules/notice/routes';
+import { pmRoutes } from './modules/pm/routes';
 import { pointsRoutes } from './modules/points/routes';
 import { creditsRoutes } from './modules/credits/routes';
 import { orderRoutes } from './modules/order/routes';
@@ -54,6 +68,7 @@ import { adminMaintenanceRoutes } from './modules/admin/maintenance';
 import { adminExtensionsRoutes } from './modules/admin/extensions';
 import { adminCheckRoutes } from './modules/admin/check';
 import { adminEmailRoutes } from './modules/admin/email';
+import { adminAlertRoutes } from './modules/admin/alert';
 import { adminPaymentRoutes } from './modules/admin/payment';
 import { adminPointRoutes } from './modules/admin/points';
 import { adminNoticeRoutes } from './modules/admin/notices';
@@ -190,29 +205,21 @@ app.use('*', banGuard());
 app.use('*', csrf);
 // 后台守卫（T3-3）：/api/admin/* 需 admin_at 且回查 gid=1，非授权一律 403（后续 admin 路由挂在此后）
 app.use('/api/admin/*', adminGuard());
+// D3 高风险后台动作审计（删/作废/退款/清空）：adminGuard 之后，仅记录授权管理员的破坏性写请求
+app.use('/api/admin/*', adminActionAudit());
 
 // 爬虫预渲染分发（§16.1 核心管线：searchbot UA + 页面路径 → R2/兜底 HTML；人类 UA 直通）
 app.use('*', prerender());
 
-// 契约 ③ registerRoute：插件路由分发。仅在核心路由未命中（404）且为非 /api 路径时接管，
-// 核心 /api 预算与 404/405 语义完全不变
-app.use('*', async (c, next) => {
-  await next();
-  if (c.req.path.startsWith('/api/')) return;
-  if (c.finalized && c.res.status !== 404) return;
-  const rt = await getExtensions(c.get('cache'), c.get('db'));
-  const hit = rt.routes.find(
-    (r) => (r.method === 'ALL' || r.method === c.req.method) && matchRegisteredPath(r.path, c.req.path),
-  );
-  if (hit) {
-    const res = await (hit.handler as (ctx: unknown) => unknown)(c);
-    if (res instanceof Response) c.res = res;
-  }
-});
+// 契约 ③ registerRoute：插件路由分发 —— 已迁入 app.notFound（见下）。
+// 原实现在 app.use 里以 `await next()` + `c.finalized && status !== 404` 判断，
+// 但 notFound 对非 /api 干净路径提前返回 200 SPA 壳（而非 404），导致契约③ 永远被短路，
+// 插件路由（/ai/chat、/mcp 等）注册了却从不生效（表现为「路由 404 → 前端拿到 HTML 报
+// Unexpected token '<'」）。迁至 notFound 内、壳页之前，保证「核心未命中」即触发。
 
 app.get('/api/health', (c) => {
   const db = c.get('db');
-  return ok(c, 'ok', { data: { status: 'ok', version: '0.1.0', queries: db.stats.d1Queries } });
+  return ok(c, 'ok', { data: { status: 'ok', version: c.env.APP_VERSION || 'dev', queries: db.stats.d1Queries } });
 });
 
 /**
@@ -290,8 +297,31 @@ app.route('/', writeRoutes());
 app.route('/', attachRoutes());
 // M2 会员自助（T2-9）：头像上传（R2 + 时间戳缓存串）
 app.route('/', myRoutes());
+app.route('/', myExportRoutes());
+// A1 草稿云同步：登录用户发帖/回帖草稿跨设备同步（主表 + 5 个历史版本）
+app.route('/', draftRoutes());
+// B2 前端遥测：错误上报 + 核心网页指标（公开写入 + 后台聚合）
+app.route('/', telemetryRoutes());
+// UI 自检诊断：面包屑 + SW 心跳守望（主线程卡死也能上报），KV 存储零迁移
+app.route('/', diagRoutes());
+// A2 每日任务 + A4 帖子打赏：零迁移，进度/幂等复用 point_log 与 checkin
+app.route('/', growthRoutes());
+// B3 内容治理：举报 / 屏蔽 / 敏感词（用户端 + admin 端，adminGuard 覆盖 /api/admin/*）
+app.route('/', moderationRoutes());
+// B2 敏感词库结构化 CRUD + 命中日志（adminGuard 覆盖 /api/admin/*）
+app.route('/', sensitiveWordsRoutes());
+// B3 后台角色管理（adminGuard 覆盖 /api/admin/*）
+app.route('/', staffRoutes());
+// B4 统一审核工作台（adminGuard 覆盖 /api/admin/*）
+app.route('/', workbenchRoutes());
+// C3 后端错误率聚合（adminGuard 覆盖 /api/admin/*）
+app.route('/', errorMetricsRoutes());
+// 自建访问统计（GET /api/stats/hit）：替代不可达的第三方 busuanzi，前端自动填充注入位 span
+app.route('/', statsRoutes());
 // 消息系统（huux_notice）：我的消息列表/已读/删除
 app.route('/', noticeRoutes());
+// A1 私信会话化：会话列表/消息/发送（消息本体仍走 bbs_notice type=7）
+app.route('/', pmRoutes());
 // M5 会员积分（T5-1）：GET /api/me/points 余额+流水分页
 app.route('/', pointsRoutes());
 // 积分交易（tt_credits）：付费主题购买/购买记录/积分面板/兑换/转账/变动记录/已购
@@ -314,6 +344,8 @@ app.route('/', pluginsRoutes());
 app.route('/', themeRoutes());
 // M3 后台（T3-4）：站点设置读写（adminGuard 已在上方注册覆盖 /api/admin/*）
 app.route('/', adminRoutes());
+// C2 告警投递状态自查（adminGuard 已覆盖 /api/admin/*）
+app.route('/', adminAlertRoutes());
 // M3 后台（T3-5）：版块 CRUD + access 矩阵、主题管理列表、计数校准
 app.route('/', adminForumRoutes());
 // M3 后台（T3-6）：用户 CRUD + 用户组 12 项权限矩阵（§D.8#5 版务位仅 gid 1-5）
@@ -326,6 +358,10 @@ app.route('/', adminRuntimeRoutes());
 app.route('/', adminMaintenanceRoutes());
 // M3 后台（T3-9）：扩展启停/配置 + ads 广告位 CRUD（§17.5）
 app.route('/', adminExtensionsRoutes());
+// D1/D2 后台配置搜索 + 配置变更审计（adminGuard 已覆盖 /api/admin/*）
+app.route('/', adminConfigRoutes());
+// C3 内容合集 / 专题：公开读 + 后台 CRUD（adminGuard 覆盖 /api/admin/*）
+app.route('/', collectionRoutes());
 // 邮箱设置（§11.3）：HTTP 邮件 API 账号池的后台配置端点
 app.route('/', adminEmailRoutes());
 // M5 后台（T5-7）：VIP 计划 CRUD + 订单查询/退款/补单 + 卡密批量生成（§15.4，通道启停/密钥走通用 extensions）
@@ -492,6 +528,26 @@ async function injectShell(
 // 带扩展名的路径一律 404 —— 静态层是 not_found_handling="none"，不会拿 HTML 顶替缺失的 .js。
 app.notFound(async (c) => {
   const p = c.req.path;
+  // 契约 ③ registerRoute：插件路由分发。仅在核心路由未命中（notFound 触发）且为非 /api、非 /files
+  // 路径时接管（核心 /api 预算与 404/405 语义完全不变）。置于 SPA 壳分支**之前**：
+  // 命中即返回插件响应（/ai/chat 返回 JSON、/mcp 返回 JSON-RPC），未命中才落到壳页/JSON 404。
+  // 注：notFound 是 Hono 在全部 use/route 未匹配时的兜底，天然等价于「核心未命中」。
+  if (!p.startsWith('/api/') && p !== '/api' && !p.startsWith('/files/') && p !== '/files') {
+    try {
+      const rt = await getExtensions(c.get('cache'), c.get('db'));
+      const hit = rt.routes.find(
+        (r) => (r.method === 'ALL' || r.method === c.req.method) && matchRegisteredPath(r.path, p),
+      );
+      if (hit) {
+        const res = await (hit.handler as (ctx: unknown) => unknown)(c);
+        if (res instanceof Response) return res;
+        // 插件 handler 未返回 Response 但已写入 c.res（契约③ 兼容）：透传；否则回落 SPA 兜底
+        if (c.res) return c.res;
+      }
+    } catch {
+      /* 插件路由异常不阻断 SPA 兜底（fail-soft，绝不让爬虫/用户拿到 5xx） */
+    }
+  }
   if (p === '/api' || p === '/files' || p.startsWith('/api/') || p.startsWith('/files/')) {
     return handleNotFound(c);
   }
@@ -545,7 +601,29 @@ app.notFound(async (c) => {
    * 首屏预载：词条包（`main.tsx` 里唯一阻塞 createRoot 的动态 import）+ bootstrap 请求。
    * 清单读不到（本地 dev / 旧产物）时仍会给出 bootstrap 那一条纯静态标签，功能不受影响。
    */
-  const preloadHtml = shellPreloadTags(await loadPreloadMap(c.env, c.req.url), siteLang);
+  /**
+   * B 首图 head 预载（LCP）：主题详情页从首帖正文提取首图 aid，生成 <link rel=preload as=image>。
+   * 与正文 img 的 srcset 口径逐字一致（见 core/shell-preload.ts），浏览器才能复用这份预载。
+   * 壳缓存已按 tid 分键（见 core/cache/edge.ts 的 shellKeyRequest），故标签随壳一起缓存、不串味。
+   * fail-soft：首帖读取失败 / 无附件图一律空串，页面行为与改动前完全一致。
+   */
+  let firstImageHtml = '';
+  const tm = /^\/thread\/(\d+)(?:\/p\/\d+)?\/?$/.exec(p);
+  if (tm) {
+    const tid = Number(tm[1]);
+    if (tid > 0 && Number.isSafeInteger(tid)) {
+      try {
+        const row = await c.get('db')
+          .prepare<{ message_fmt: string }>('SELECT message_fmt FROM bbs_post WHERE tid = ? AND isfirst = 1')
+          .bind(tid)
+          .first<{ message_fmt: string }>();
+        if (row) firstImageHtml = threadFirstImagePreload(String(row.message_fmt ?? ''));
+      } catch {
+        /* 首图预载是渐进增强：任何异常都静默跳过，绝不影响壳页下发 */
+      }
+    }
+  }
+  const preloadHtml = shellPreloadTags(await loadPreloadMap(c.env, c.req.url), siteLang) + firstImageHtml;
   return injectShell(
     res,
     themeId,

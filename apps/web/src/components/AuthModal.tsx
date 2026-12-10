@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router';
 import { useAuthModal } from '../store/authModal';
 import { useAuth } from '../store/auth';
@@ -6,6 +6,7 @@ import { LoginForm, RegisterForm } from './AuthForms';
 import { Icon } from './icons';
 import { cx } from './ui';
 import { useT } from '../lib/i18n';
+import { useOverlay } from '../hooks/useOverlay';
 
 /**
  * 登录/注册弹窗（Layout 挂载，全前台可用）：
@@ -20,6 +21,7 @@ export function AuthModal() {
   const t = useT();
   const navigate = useNavigate();
   const load = useAuth((s) => s.load);
+  const panelRef = useRef<HTMLElement>(null);
 
   /**
    * 每次打开弹窗刷新一次 bootstrap：`setting.userCreateEmailOn` 与 `mailOn`（邮件账号池是否可用）都是服务端算出来的，
@@ -29,13 +31,8 @@ export function AuthModal() {
     if (open) void load(true);
   }, [open, load]);
 
-  /* Esc 关闭 */
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && closeAuth();
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [open, closeAuth]);
+  /* Esc / 焦点陷阱 / 焦点归还 / 滚动锁统一交给 useOverlay */
+  useOverlay(open, closeAuth, panelRef);
 
   if (!open) return null;
 
@@ -48,11 +45,14 @@ export function AuthModal() {
     <div className="fixed inset-0 z-[1500]">
       <div className="modal-fade absolute inset-0 bg-black/50" onClick={closeAuth} aria-hidden="true" />
       <div className="absolute left-1/2 top-1/2 w-full max-w-md -translate-x-1/2 -translate-y-1/2 px-4">
-        <section className="auth-panel modal-pop relative max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-[6px] px-6 py-8 sm:px-10">
+        <section
+          ref={panelRef}
+          className="auth-panel modal-pop relative max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-[6px] px-6 py-8 sm:px-10"
+        >
           <button
             type="button"
             className="absolute right-2 top-2 flex size-9 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            aria-label={t('close_nav')}
+            aria-label={t('close')}
             onClick={closeAuth}
           >
             <Icon name="close" className="size-5" />
@@ -82,7 +82,14 @@ export function AuthModal() {
               </button>
             ))}
           </div>
-          {tab === 'login' ? <LoginForm onSuccess={closeAuth} /> : <RegisterForm onSuccess={closeAuth} />}
+          {/* 两个表单都挂载、用 hidden 缓存输入：切 tab 不再清空已填内容；
+              active 让隐藏的一方跳过 Turnstile 初始化（0 尺寸容器无法渲染挂件） */}
+          <div hidden={tab !== 'login'}>
+            <LoginForm onSuccess={closeAuth} active={tab === 'login'} />
+          </div>
+          <div hidden={tab !== 'register'}>
+            <RegisterForm onSuccess={closeAuth} active={tab === 'register'} />
+          </div>
           <div className="mt-6 text-center text-sm text-muted-foreground">
             {tab === 'login' ? (
               <>

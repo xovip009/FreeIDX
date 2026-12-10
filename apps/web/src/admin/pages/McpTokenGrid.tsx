@@ -14,7 +14,7 @@ import { createMcpToken, getMcpTokens, revokeMcpToken } from '../api';
 import type { McpTokenCreated } from '../types';
 import { useAdminT } from '../t';
 import { useAdminAction, useBatchAction } from '../use-action';
-import { Alert, Button, Card, Checkbox, ErrorState, Select, Table, cx, inputCls } from '../ui';
+import { Alert, Button, Card, Checkbox, ConfirmModal, ErrorState, Select, Table, cx, inputCls } from '../ui';
 import { Icon } from '../../components/icons';
 import { fmtDate } from '../../lib/api';
 
@@ -38,6 +38,8 @@ export function McpTokenGrid() {
   const [scopes, setScopes] = useState<McpToolScope[]>(['read']);
   const [expireDays, setExpireDays] = useState(0);
   const [created, setCreated] = useState<McpTokenCreated | null>(null);
+  /** 待撤销令牌（含名称）：撤销后持有者立即失效，必须二次确认 */
+  const [revoking, setRevoking] = useState<{ id: number; name: string } | null>(null);
 
   const create = useAdminAction(
     () => createMcpToken({ name: name.trim() || 'AI client', scopes: scopes.join(','), expireDays }),
@@ -170,7 +172,7 @@ export function McpTokenGrid() {
                 {r.revoked ? (
                   <span className="text-xs text-muted">{t('mcp_revoked', '已撤销')}</span>
                 ) : (
-                  <Button variant="danger" size="sm" onClick={() => void batch.run([() => revokeMcpToken(r.id)], t('mcp_revoked', '已撤销'))}>
+                  <Button variant="danger" size="sm" onClick={() => setRevoking({ id: r.id, name: r.name || `#${r.id}` })}>
                     {t('mcp_revoke', '撤销')}
                   </Button>
                 )}
@@ -186,6 +188,19 @@ export function McpTokenGrid() {
           )}
         </p>
       </Card>
+
+      <ConfirmModal
+        open={revoking !== null}
+        loading={batch.pending}
+        text={`${t('mcp_revoke', '撤销')}「${revoking?.name ?? ''}」 · ${t('confirm_delete_q', '确定删除？')}`}
+        onConfirm={() => {
+          if (!revoking) return;
+          const id = revoking.id;
+          setRevoking(null);
+          void batch.run([() => revokeMcpToken(id)], t('mcp_revoked', '已撤销'));
+        }}
+        onCancel={() => setRevoking(null)}
+      />
     </div>
   );
 }

@@ -9,7 +9,8 @@ import type { Context } from 'hono';
 import type { D1b } from '../../core/db';
 import type { Cache } from '../../core/cache';
 import type { Env } from '../../types/env';
-import { loadSetting } from '../../core/loaders';
+import { loadForumlist, loadSetting } from '../../core/loaders';
+import { extractRichResults, forumNameOf, normForumNameI18n } from '@freeidx/shared';
 import { createApiT } from '../../core/i18n';
 import { getExtensions } from '../../core/extensions';
 import { escAttr } from '../../core/fmt';
@@ -25,6 +26,7 @@ interface SeoDeps {
 
 interface ThreadSeoRow {
   tid: number;
+  fid: number;
   subject: string;
   username: string;
   create_date: number;
@@ -48,7 +50,7 @@ export async function generateThreadSeoHtml(deps: SeoDeps, tid: number): Promise
     const { db, cache, env } = deps;
     const th = await db
       .prepare<ThreadSeoRow>(
-        'SELECT tid,subject,username,create_date,posts,views,ok,content_buy FROM bbs_thread WHERE tid = ?',
+        'SELECT tid,fid,subject,username,create_date,posts,views,ok,content_buy FROM bbs_thread WHERE tid = ?',
       )
       .bind(tid)
       .first<ThreadSeoRow>();
@@ -65,7 +67,26 @@ export async function generateThreadSeoHtml(deps: SeoDeps, tid: number): Promise
     // 写时定稿无请求上下文：主域名取后台「站点网址」优先，SITE_URL 兜底；都未配置则用相对路径
     const site = canonicalBaseFromSetting(setting, env);
     const canonical = `${site}/thread/${tid}`;
-    const meta = newPageMeta('thread', canonical, setting, { tid, seoTitle: th.subject, lastDate: th.create_date });
+    // B4：面包屑第二级取版块名（站点语言取词，与版块页口径一致）；forumlist 三层缓存命中时零 D1 开销。
+    const forumlist = await loadForumlist(cache, db);
+    const f = forumlist[Number(th.fid)];
+    const forumName = f ? forumNameOf(f.name, normForumNameI18n(f.name_i18n), setting.lang) : '';
+    // 静态页无购买态：付费主题剥离段内正文，免费主题仅去掉历史残留标记
+    const contentHtml = Number(th.content_buy) > 0
+      ? redactPaidBlocks(first?.message_fmt ?? '')
+      : stripPaidMarkers(first?.message_fmt ?? '');
+    // C1：在脱敏后的正文上提取 FAQ/HowTo，确保付费段内容不进入结构化数据
+    const rich = extractRichResults(contentHtml);
+    const meta = newPageMeta('thread', canonical, setting, {
+      tid,
+      seoTitle: th.subject,
+      lastDate: th.create_date,
+      username: th.username,
+      posts: th.posts,
+      forumName,
+      faq: rich.faq,
+      howTo: rich.howTo,
+    });
 
     // 契约⑤：插件（seo）贡献 OG/JSON-LD/head 片段，核心保底 title/canonical 已在 renderFallbackHtml 输出
     const rt = await getExtensions(cache, db);
@@ -76,12 +97,7 @@ export async function generateThreadSeoHtml(deps: SeoDeps, tid: number): Promise
       `<main><article><h1>${escAttr(th.subject)}</h1>` +
       `<p>${escAttr(t('seo.author', { name: th.username }))} · <time datetime="${date}">${date.slice(0, 10)}</time>` +
       ` · ${escAttr(t('seo.replies', { n: th.posts }))} · ${escAttr(t('seo.views', { n: th.views }))}</p>` +
-      // 静态页无购买态：付费主题剥离段内正文，免费主题仅去掉历史残留标记
-      `<div>${
-        Number(th.content_buy) > 0
-          ? redactPaidBlocks(first?.message_fmt ?? '')
-          : stripPaidMarkers(first?.message_fmt ?? '')
-      }</div></article>` +
+      `<div>${contentHtml}</div></article>` +
       (th.posts > 0 ? `<p><a href="${escAttr(`${site}/thread/${tid}/p/2`)}">${escAttr(t('seo.nextPage'))}</a></p>` : '') +
       `</main>`;
 
@@ -192,14 +208,91 @@ export async function seoRebuildRenamed(deps: SeoDeps, limit = 10): Promise<numb
     .prepare<{ tid: number }>('SELECT tid FROM bbs_thread WHERE uid = ? AND tid > ? ORDER BY tid ASC LIMIT ?')
     .bind(uid, cursor, limit)
     .all();
+  // G3：有界并发替代逐条 await。每条独立写 seo/{tid}.html，彼此无顺序依赖；
+  // 批大小 5 控制单批 D1/R2 子请求峰值，避免 cron 单轮串行耗时随 limit 线性放大。
+  const CONCURRENCY = 5;
   let done = 0;
-  for (const row of r.results) {
-    const tid = Number(row.tid);
-    if (!(await generateThreadSeoHtml({ db, cache, env }, tid))) await deleteThreadSeoHtml({ db, cache, env }, tid);
-    done++;
+  for (let i = 0; i < r.results.length; i += CONCURRENCY) {
+    const batch = r.results.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      batch.map(async (row) => {
+        const tid = Number(row.tid);
+        if (!(await generateThreadSeoHtml({ db, cache, env }, tid))) await deleteThreadSeoHtml({ db, cache, env }, tid);
+      }),
+    );
+    done += batch.length;
   }
   if (r.results.length < limit) q.shift();
   else q[0] = { uid, cursor: Number(r.results[r.results.length - 1]?.tid ?? cursor) };
   await db.prepare('REPLACE INTO bbs_kv (k,v,expiry) VALUES (?,?,?)').bind(RENAME_QUEUE_KEY, JSON.stringify(q), RENAME_QUEUE_TTL).run();
   return done;
+}
+
+/* ---------------- B1 存量 SEO 产物有界回填 ---------------- */
+
+/** 回填游标键：v = {cursor,total,done}；30 天后自动清理，避免长期残留 */
+const REBUILD_CURSOR_KEY = 'seo:rebuild-cursor';
+const REBUILD_CURSOR_TTL = 30 * 86400;
+const REBUILD_CONCURRENCY = 5;
+
+export interface SeoRebuildProgress {
+  cursor: number;
+  total: number;
+  done: boolean;
+  lastCount: number;
+}
+
+async function readRebuildProgress(db: D1b): Promise<SeoRebuildProgress> {
+  const row = await db.prepare<{ v: string }>('SELECT v FROM bbs_kv WHERE k = ?').bind(REBUILD_CURSOR_KEY).first<{ v: string }>();
+  try {
+    const p = JSON.parse(row?.v ?? '{}') as Partial<SeoRebuildProgress>;
+    return {
+      cursor: Math.max(0, Math.trunc(Number(p.cursor) || 0)),
+      total: Math.max(0, Math.trunc(Number(p.total) || 0)),
+      done: p.done === true,
+      lastCount: 0,
+    };
+  } catch {
+    return { cursor: 0, total: 0, done: false, lastCount: 0 };
+  }
+}
+
+/**
+ * 管理员触发的有界回填：按 tid 升序推进游标，每批 ≤limit 条、批内并发 5（子请求预算内）。
+ * 每条独立写 seo/{tid}.html，彼此无顺序依赖；未过审主题顺带删旧产物。
+ * 与改名队列的区别：这是全量存量补齐（B3/B4 结构化数据），只由后台显式触发，不进 cron。
+ */
+export async function rebuildSeoBatch(deps: SeoDeps, limit = 20): Promise<SeoRebuildProgress> {
+  const { db, cache, env } = deps;
+  const p = await readRebuildProgress(db);
+  if (p.done) return p;
+  const size = Math.max(1, Math.min(50, Math.trunc(limit) || 20));
+  const rows = await db
+    .prepare<{ tid: number }>('SELECT tid FROM bbs_thread WHERE tid > ? ORDER BY tid ASC LIMIT ?')
+    .bind(p.cursor, size)
+    .all();
+  for (let i = 0; i < rows.results.length; i += REBUILD_CONCURRENCY) {
+    const batch = rows.results.slice(i, i + REBUILD_CONCURRENCY);
+    await Promise.all(
+      batch.map(async (row) => {
+        const tid = Number(row.tid);
+        if (!(await generateThreadSeoHtml({ db, cache, env }, tid))) await deleteThreadSeoHtml({ db, cache, env }, tid);
+      }),
+    );
+  }
+  const last = rows.results.length ? Number(rows.results[rows.results.length - 1]!.tid) : p.cursor;
+  const next: SeoRebuildProgress = {
+    cursor: last,
+    total: p.total + rows.results.length,
+    done: rows.results.length < size,
+    lastCount: rows.results.length,
+  };
+  await db.prepare('REPLACE INTO bbs_kv (k,v,expiry) VALUES (?,?,?)')
+    .bind(REBUILD_CURSOR_KEY, JSON.stringify(next), REBUILD_CURSOR_TTL).run();
+  return next;
+}
+
+/** 重置回填游标（管理员「重新开始」） */
+export async function resetSeoRebuild(db: D1b): Promise<void> {
+  await db.prepare('DELETE FROM bbs_kv WHERE k = ?').bind(REBUILD_CURSOR_KEY).run();
 }

@@ -7,7 +7,7 @@ import { app } from '../src/index';
 import { l0Clear } from '../src/core/cache';
 import { ACCESS_TOKEN_TTL, issueAccessToken, signJwt, verifyJwt } from '../src/core/auth/jwt';
 import { issueAdminToken, readAdminToken } from '../src/core/auth/admin';
-import { ipToLong } from '../src/core/auth/session';
+import { IPV6_MARKER, ipToLong, ipToStr, SESSION_TOUCH_INTERVAL, touchSession } from '../src/core/auth/session';
 import { fakeD1Sql, fakeKv, type SqlRule } from './helpers/fake-d1';
 
 const SECRET = 'unit-test-jwt-secret';
@@ -32,7 +32,7 @@ function rules(extra: SqlRule[] = []): SqlRule[] {
     { test: /SELECT COUNT\(\*\) AS c FROM bbs_user$/, first: { c: 0 } },
     /* bootstrap「我的」计数卡（0002_social 关注/收藏、0006_notice 未读）：
        4 个标量子查询合并为一条 SQL（首屏性能项），单条 COUNT 规则不再命中它 */
-    { test: /AS followers/, first: { followers: 0, following: 0, favorites: 0, unread: 0 } },
+    { test: /AS followers/, first: { followers: 0, following: 0, favorites: 0, unread: 0, staffRoles: 2, staffFids: '3,5' } },
     { test: /SELECT COUNT\(\*\) AS c FROM bbs_follow/, first: { c: 0 } },
     { test: /SELECT COUNT\(\*\) AS c FROM bbs_favorite/, first: { c: 0 } },
     { test: /SELECT COUNT\(\*\) AS c FROM bbs_notice/, first: { c: 0 } },
@@ -42,7 +42,8 @@ function rules(extra: SqlRule[] = []): SqlRule[] {
     /* 在线数（bootstrap 随下发，L0/30s 读穿） */
     { test: /SELECT COUNT\(\*\) AS c FROM bbs_session/, first: { c: 0 } },
     { test: /REPLACE INTO bbs_session/, rows: [] },
-    { test: /SELECT uid,last_date FROM bbs_session/, first: null },
+    { test: /DELETE FROM bbs_session WHERE sid IN/, rows: [] }, // D1 并发会话上限淘汰（未超限=零删除）
+    { test: /SELECT uid,last_date/, first: null },
   ];
 }
 
@@ -93,37 +94,82 @@ describe('JWT HS256（WebCrypto）', () => {
   });
 });
 
-describe('ipToLong', () => {
-  it('IPv4 → 无符号整数；IPv6/非法 → 0', () => {
+describe('ipToLong / ipToStr（A3 IPv6 折叠）', () => {
+  it('IPv4 → 无符号整数，展示回点分', () => {
     expect(ipToLong('127.0.0.1')).toBe(2130706433);
     expect(ipToLong('255.255.255.255')).toBe(4294967295);
-    expect(ipToLong('::1')).toBe(0);
+    expect(ipToStr(ipToLong('1.2.3.4'))).toBe('1.2.3.4');
+  });
+
+  it('IPv6 按前 64 位折叠到高位标记区间，不与 IPv4 冲突', () => {
+    const a = ipToLong('2001:db8:1234:5678:aaaa:bbbb:cccc:dddd');
+    const b = ipToLong('2001:db8:1234:5678:1111:2222:3333:4444');
+    const other = ipToLong('2001:db8:9999:5678:aaaa:bbbb:cccc:dddd');
+    expect(a).toBeGreaterThanOrEqual(IPV6_MARKER);
+    expect(a).toBe(b); // 同 /64 同桶
+    expect(a).not.toBe(other); // 不同 /64 分桶
+    expect(ipToLong('::1')).not.toBe(0);
+    expect(ipToStr(a)).toMatch(/^v6:[0-9a-f]{8}$/);
+  });
+
+  it('非法串 → 0，且 v4 越界不再误判合法', () => {
     expect(ipToLong('')).toBe(0);
+    expect(ipToLong('999.1.1.1')).toBe(0);
+  });
+});
+
+describe('touchSession（B1 低频刷新）', () => {
+  it('节流间隔为 180s，低于 5min 在线 GC 窗口', () => {
+    expect(SESSION_TOUCH_INTERVAL).toBe(180);
+  });
+
+  it('URL 未变只更新 last_date；URL 变化才一并写 url', async () => {
+    const { db, calls } = fakeD1Sql([
+      { test: /UPDATE bbs_session SET last_date = \?, url = \?/, rows: [] },
+      { test: /UPDATE bbs_session SET last_date = \? WHERE/, rows: [] },
+    ]);
+    await touchSession(db as never, 'sid1', '/thread/1', '/thread/1');
+    await touchSession(db as never, 'sid1', '/thread/2', '/thread/1');
+    expect(calls[0]!.params).toHaveLength(2);
+    expect(calls[1]!.params).toHaveLength(3);
+    expect(calls[1]!.params[1]).toBe('/thread/2');
   });
 });
 
 describe('双轨合并', () => {
   it('session 轨命中：sid → uid → me', async () => {
     const now = Math.floor(Date.now() / 1000);
-    const { env } = envFor(rules([{ test: /SELECT uid,last_date FROM bbs_session/, first: { uid: 1, last_date: now } }]));
+    const { env } = envFor(rules([{ test: /SELECT uid,last_date/, first: { uid: 1, last_date: now } }]));
     const me = await meOf(env, 'sid=abcdef;');
     expect(me).toMatchObject({ uid: 1, username: 'admin' });
+    // B3：bootstrap me 段下发后台角色标记，供 AdminLayout 放行非 gid=1 的授权 staff
+    expect((me as { hasAdminRole?: boolean }).hasAdminRole).toBe(true);
+    // C2：staff_role fid 列表随同一条 SQL 下发，前台据此判定版务按钮
+    expect((me as { modFids?: number[] }).modFids).toEqual([3, 5]);
   });
 
-  it('session 缺失由 JWT 重建：at 有效 → me 非空 + 下发新 sid cookie', async () => {
+  it('session 缺失由 JWT 重建：at 有效 → me 非空 + 下发新 sid cookie（A7：不覆盖 csrf）', async () => {
     const token = await issueAccessToken(SECRET, 1, USER.token_version);
     const { env, calls } = envFor(rules());
     const res = await app.request('/api/bootstrap', { headers: { cookie: `at=${token}` } }, env as never);
     const body = (await res.json()) as { data: { me: { uid: number } | null } };
     expect(body.data.me?.uid).toBe(1);
     expect(calls.some((c) => /REPLACE INTO bbs_session/.test(c.sql))).toBe(true);
-    expect(res.headers.get('set-cookie') ?? '').toMatch(/sid=[0-9a-f]{32}/);
+    /* A7：csrf 中间件已先签发 csrf Cookie，setSidCookie 必须用 append 语义。
+       旧实现 c.header('Set-Cookie', ...) 会把刚签发的 csrf 覆盖掉，前端下一次写请求直接 403。 */
+    const cookies = (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie?.()
+      ?? [res.headers.get('set-cookie') ?? ''];
+    expect(cookies.some((v) => /^sid=[0-9a-f]{32}/.test(v))).toBe(true);
+    expect(cookies.some((v) => /^csrf=/.test(v))).toBe(true);
+    const sid = cookies.find((v) => /^sid=/.test(v)) ?? '';
+    expect(sid).toMatch(/HttpOnly/i);
+    expect(sid).toMatch(/SameSite=Lax/i);
   });
 
   it('sid 留存但 session 行已被 cron GC 删除：JWT 轨仍重建 session（在线状态不永久丢失）', async () => {
     const token = await issueAccessToken(SECRET, 1, USER.token_version);
     // 浏览器仍带 sid，但 bbs_session 行已不存在；旧实现按 !sid 判定会跳过重建
-    const { env, calls } = envFor(rules([{ test: /SELECT uid,last_date FROM bbs_session/, first: null }]));
+    const { env, calls } = envFor(rules([{ test: /SELECT uid,last_date/, first: null }]));
     const res = await app.request('/api/bootstrap', { headers: { cookie: `sid=stale; at=${token}` } }, env as never);
     const body = (await res.json()) as { data: { me: { uid: number } | null } };
     expect(body.data.me?.uid).toBe(1);

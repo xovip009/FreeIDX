@@ -4,7 +4,7 @@
  * 私钥永不回显；退款编排复用 payment-core issueRefund（通道退款 + 状态机回写），补单复用状态机 markPaid/fulfillOrder（幂等）。
  */
 import { Hono } from 'hono';
-import { Code, LEVEL_GROUP_MIN, type ApiKey, type OrderStatusValue } from '@freeidx/shared';
+import { Code, LEVEL_GROUP_MIN, OrderStatus, type ApiKey, type OrderStatusValue } from '@freeidx/shared';
 import { AppError, ok } from '../../middleware/envelope';
 import type { D1b } from '../../core/db';
 import type { Cache } from '../../core/cache';
@@ -13,6 +13,7 @@ import {
   deletePlan,
   findPlan,
   fulfillOrder,
+  getOrder,
   listAllPlans,
   listOrdersForAdmin,
   markPaid,
@@ -154,6 +155,14 @@ export function adminPaymentRoutes(): Hono<ReadEnv> {
     const t = c.get('t');
     const orderNo = c.req.param('no') ?? '';
     if (!orderNo) throw new AppError(Code.VALIDATION_ERROR, t('pay.orderNoRequired'));
+    // 路由层预校验：终态退款直接幂等返回，非 paid/fulfilled 单在触碰通道前拒绝。
+    // issueRefund 内仍有同样的守卫（防跨路由调用），此处只减少无效请求与误报。
+    const existing = await getOrder(core.db, orderNo);
+    if (!existing) throw new AppError(Code.NOT_FOUND, t('common.orderNotFound'));
+    if (existing.status === OrderStatus.REFUNDED) return ok(c, t('admin.refundDone'), { data: orderDto(existing) });
+    if (existing.status !== OrderStatus.PAID && existing.status !== OrderStatus.FULFILLED) {
+      throw new AppError(Code.VALIDATION_ERROR, t('order.refundDenied' as ApiKey));
+    }
     const r = await issueRefund(core, c.env, orderNo, nowSec(), t);
     if (!r.ok) throw new AppError(Code.VALIDATION_ERROR, t((r.reason ?? 'order.refundDenied') as ApiKey));
     return ok(c, t('admin.refundDone'), { data: orderDto(r.order!) });

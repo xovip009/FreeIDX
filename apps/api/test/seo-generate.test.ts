@@ -10,7 +10,7 @@ import { Code } from '@freeidx/shared';
 import { fakeD1Sql, fakeKv, type SqlRule } from './helpers/fake-d1';
 import { Cache, l0Clear } from '../src/core/cache';
 import type { D1b } from '../src/core/db';
-import { generateThreadSeoHtml, deleteThreadSeoHtml, seoKey, enqueueSeoRename, seoRebuildRenamed } from '../src/modules/seo/generate';
+import { generateThreadSeoHtml, deleteThreadSeoHtml, seoKey, enqueueSeoRename, seoRebuildRenamed, rebuildSeoBatch, resetSeoRebuild } from '../src/modules/seo/generate';
 
 const now = () => Math.floor(Date.now() / 1000);
 const SETTING = JSON.stringify({
@@ -25,12 +25,12 @@ const GROUP_ADMIN = {
 };
 const FORUM1 = { fid: 1, name: '默认版块', rank: 1, threads: 2, todayposts: 0, todaythreads: 0, brief: '', announcement: '', accesson: 0, orderby: 0, icon: 0, moduids: '', seo_title: '', seo_keywords: '' };
 const AUTHOR = { uid: 1, gid: 1, username: 'admin', avatar: 7, password: 'x', salt: '', token_version: 0, email: 'a@b.c', threads: 2, posts: 5 };
-const SEO_THREAD = { tid: 500, subject: '新标题', username: 'admin', create_date: 1700000000, posts: 0, views: 1, ok: 1 };
+const SEO_THREAD = { tid: 500, fid: 1, subject: '新标题', username: 'admin', create_date: 1700000000, posts: 0, views: 1, ok: 1 };
 
 /** 生成侧读取的 SELECT（须排在通用 bbs_thread/bbs_post 规则之前） */
 function seoRules(): SqlRule[] {
   return [
-    { test: /SELECT tid,subject,username,create_date,posts,views,ok,content_buy FROM bbs_thread/, first: () => ({ ...SEO_THREAD, content_buy: 0 }) },
+    { test: /SELECT tid,fid,subject,username,create_date,posts,views,ok,content_buy FROM bbs_thread/, first: () => ({ ...SEO_THREAD, content_buy: 0 }) },
     { test: /SELECT message_fmt FROM bbs_post WHERE tid = \? ORDER BY pid ASC/, first: { message_fmt: '<p>正文</p>' } },
     { test: /SELECT v FROM bbs_kv WHERE k = \?/, first: { v: SETTING } },
     { test: /SELECT v FROM bbs_cache/, first: null },
@@ -101,6 +101,8 @@ describe('SEO 生成侧单元（T2-7）', () => {
     expect(html).toContain('新标题');
     expect(html).toContain('<p>正文</p>');
     expect(html).toContain('http://localhost/thread/500');
+    // B4：面包屑第二级必须是版块名（forumName 由 generate 侧传入，缺字段时此断言失败）
+    expect(html).toContain('默认版块');
     expect(d.r2.store.get(seoKey(500))?.opts).toMatchObject({ httpMetadata: { contentType: 'text/html; charset=utf-8' } });
   });
 
@@ -195,7 +197,9 @@ describe('改名 SEO 重建队列（§20.2 C 档）', () => {
       { test: /SELECT v FROM bbs_kv WHERE k = \?/, first: (p: readonly unknown[]) => ({ v: String(p[0]) === QUEUE_KEY ? JSON.stringify(queue) : SETTING }) },
       { test: /REPLACE INTO bbs_kv/, rows: [] },
       { test: /SELECT tid FROM bbs_thread WHERE uid = \? AND tid > \? ORDER BY tid ASC LIMIT \?/, rows: (p: readonly unknown[]) => tids.filter((t) => t > Number(p[1])).slice(0, Number(p[2])).map((tid) => ({ tid })) },
-      { test: /SELECT tid,subject,username,create_date,posts,views,ok,content_buy FROM bbs_thread/, first: () => ({ ...SEO_THREAD, ok: over.threadOk ?? 1, content_buy: 0 }) },
+      { test: /SELECT tid,fid,subject,username,create_date,posts,views,ok,content_buy FROM bbs_thread/, first: () => ({ ...SEO_THREAD, ok: over.threadOk ?? 1, content_buy: 0 }) },
+      { test: /FROM bbs_forum ORDER BY/, rows: [FORUM1] },
+      { test: /bbs_forum_access/, rows: [] },
       { test: /SELECT message_fmt FROM bbs_post WHERE tid = \? ORDER BY pid ASC/, first: { message_fmt: '<p>正文</p>' } },
       { test: /SELECT v FROM bbs_cache/, first: null },
       { test: /REPLACE INTO bbs_cache/, rows: [] },
@@ -262,5 +266,64 @@ describe('改名 SEO 重建队列（§20.2 C 档）', () => {
     const e2 = { DB: db, CACHE: fakeKv(), FILES: {}, SITE_URL: 'http://localhost' };
     const c2 = new Cache(e2 as never, db as never);
     expect(await seoRebuildRenamed({ db: db as never, cache: c2, env: e2 as never })).toBe(0);
+  });
+});
+
+describe('B1 存量 SEO 有界回填（管理员触发）', () => {
+  function backfillRules(tids: number[]) {
+    const kv = new Map<string, string>();
+    const rules: SqlRule[] = [
+      // 游标键优先，其余 bbs_kv 读（setting / 扩展）回落固定值
+      { test: /SELECT v FROM bbs_kv WHERE k = \?/, first: (p: readonly unknown[]) => {
+        const k = String(p[0]);
+        return k === 'seo:rebuild-cursor' ? (kv.has(k) ? { v: kv.get(k)! } : null) : { v: SETTING };
+      } },
+      { test: /REPLACE INTO bbs_kv \(k,v,expiry\) VALUES \(\?,\?,\?\)/, changes: 1, apply: (p) => { kv.set(String(p[0]), String(p[1])); } },
+      { test: /DELETE FROM bbs_kv WHERE k = \?/, changes: 1, apply: (p) => { kv.delete(String(p[0])); } },
+      { test: /SELECT tid FROM bbs_thread WHERE tid > \? ORDER BY tid ASC LIMIT \?/, rows: (p: readonly unknown[]) => tids.filter((t) => t > Number(p[0])).slice(0, Number(p[1])).map((tid) => ({ tid })) },
+      { test: /SELECT tid,fid,subject,username,create_date,posts,views,ok,content_buy FROM bbs_thread/, first: () => ({ ...SEO_THREAD, content_buy: 0 }) },
+      { test: /FROM bbs_forum ORDER BY/, rows: [FORUM1] },
+      { test: /bbs_forum_access/, rows: [] },
+      { test: /SELECT message_fmt FROM bbs_post WHERE tid = \? ORDER BY pid ASC/, first: { message_fmt: '<p>正文</p>' } },
+      { test: /SELECT v FROM bbs_cache/, first: null },
+      { test: /REPLACE INTO bbs_cache/, rows: [] },
+      { test: /DELETE FROM bbs_cache/, rows: [] },
+    ];
+    return { rules, kv };
+  }
+
+  it('有界回填：每批 ≤limit，游标推进，尾批 done=true', async () => {
+    const tids = [11, 12, 13, 14, 15];
+    const { rules, kv } = backfillRules(tids);
+    const { db, calls } = fakeD1Sql(rules);
+    const r2 = fakeR2();
+    const env = { DB: db, CACHE: fakeKv(), FILES: r2, SITE_URL: 'http://localhost' };
+    const cache = new Cache(env as never, db as never);
+
+    const p1 = await rebuildSeoBatch({ db: db as never, cache, env: env as never }, 3);
+    expect(p1.lastCount).toBe(3);
+    expect(p1.cursor).toBe(13);
+    expect(p1.done).toBe(false);
+    expect(p1.total).toBe(3);
+    expect(r2.store.has(seoKey(11))).toBe(true);
+    expect(r2.store.has(seoKey(14))).toBe(false);
+
+    const p2 = await rebuildSeoBatch({ db: db as never, cache, env: env as never }, 3);
+    expect(p2.lastCount).toBe(2);
+    expect(p2.done).toBe(true); // 尾批 < limit → 完成
+    expect(p2.total).toBe(5);
+    expect(r2.store.has(seoKey(15))).toBe(true);
+
+    // 已完成后再调用不重复生成
+    const before = r2.store.size;
+    await rebuildSeoBatch({ db: db as never, cache, env: env as never }, 3);
+    expect(r2.store.size).toBe(before);
+
+    // reset 清空游标后可重新开始
+    await resetSeoRebuild(db as never);
+    expect(kv.has('seo:rebuild-cursor')).toBe(false);
+    const p3 = await rebuildSeoBatch({ db: db as never, cache, env: env as never }, 2);
+    expect(p3.cursor).toBe(12);
+    expect(calls.some((c) => /SELECT tid FROM bbs_thread WHERE tid > \? ORDER BY tid ASC LIMIT \?/.test(c.sql))).toBe(true);
   });
 });

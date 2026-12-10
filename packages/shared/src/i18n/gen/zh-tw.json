@@ -239,6 +239,7 @@
     "ai_provider_moka": "魔搭 ModelScope",
     "ai_provider_tianshu": "商湯 SenseNova",
     "md_source_mode": "Markdown 原始碼",
-    "md_editor_mode": "富文字編輯"
+    "md_editor_mode": "富文字編輯",
+    "md_loading": "編輯器載入中…"
   }
 }

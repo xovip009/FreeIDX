@@ -19,6 +19,12 @@ dist/
 .env.*
 .dev.vars
 **/.dev.vars
+.cf_token
+.cf_account
+.cf-*.json
+**/.cf_token
+**/.cf_account
+**/.cf-*.json
 
 # 版本化部署包 + 打包工作区（不进仓库，走 release/ 本地交付）
 release/

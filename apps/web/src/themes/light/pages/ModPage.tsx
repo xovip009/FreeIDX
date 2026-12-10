@@ -4,7 +4,7 @@
  *  权限由服务端 GET /api/mod/forums/:fid 计算（perms.allowmod/allowdelete/allowmove），前端不做权限推断；
  *  操作复用 POST /api/mod/threads（写 modlog + 版务通知 + 缓存失效），与帖子页版务按钮同一后端。
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ModForumData } from '@freeidx/shared';
@@ -53,10 +53,14 @@ export function ModPage() {
     placeholderData: (prev) => prev,
   });
 
-  const tids = [...selected];
+  /* A5：fid / 页码切换后列表内容已换，旧页选中的 tid 不能带到新页批量操作（effect 会在首帧后清空 selected） */
+  useEffect(() => setSelected(new Set()), [fid, page]);
+  /* 双保险：即便 effect 尚未执行，批量操作也只取当前页中仍被勾选项 */
+  const pageRows = list.data?.list ?? [];
+  const tids = pageRows.filter((x) => selected.has(x.tid)).map((x) => x.tid);
   const act = useMutation({
     mutationFn: (v: { action: 'top' | 'untop' | 'close' | 'digest' | 'move' | 'delete'; value?: number }) =>
-      modThreads({ tids, action: v.action, value: v.value ?? 0 }),
+      modThreads({ tids, action: v.action, value: v.value ?? 0, expectFid: fid }),
     onSuccess: () => {
       setNotice(t('mod_action_done'));
       setSelected(new Set());
@@ -115,12 +119,22 @@ export function ModPage() {
             <input
               type="checkbox"
               className="size-4 cursor-pointer accent-brand"
-              checked={data.list.length > 0 && selected.size === data.list.length}
-              onChange={(e) => setSelected(e.target.checked ? new Set(data.list.map((x) => x.tid)) : new Set())}
+              checked={data.list.length > 0 && data.list.every((x) => selected.has(x.tid))}
+              onChange={(e) =>
+                setSelected((prev) => {
+                  const next = new Set(prev);
+                  /* 取消全选只移除当前页成员，不动其它页（本页以外本就不该残留，effect 已清） */
+                  for (const x of data.list) {
+                    if (e.target.checked) next.add(x.tid);
+                    else next.delete(x.tid);
+                  }
+                  return next;
+                })
+              }
             />
             {t('select_all')}
           </label>
-          <span className="text-xs text-lt-grey">{t('mod_selected', { count: selected.size })}</span>
+          <span className="text-xs text-lt-grey">{t('mod_selected', { count: tids.length })}</span>
           <span className="mx-1 hidden h-4 w-px bg-zh-line sm:block" />
           {perms?.allowmod && (
             <>

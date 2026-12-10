@@ -182,17 +182,44 @@ function validate(
   return out;
 }
 
-/** 读 kv 'setting' 存储态 JSON（解析失败视为空对象） */
-async function readSettingRaw(db: D1b): Promise<Record<string, unknown>> {
+/** 读 kv 'setting' 存储态：同时返回原始串用于 CAS 比较 */
+async function readSettingEntry(db: D1b): Promise<{ value: Record<string, unknown>; raw: string }> {
   const row = await db
     .prepare<{ v: string }>('SELECT v FROM bbs_kv WHERE k = ?')
     .bind('setting')
     .first<{ v: string }>();
+  const raw = row?.v ?? '';
   try {
-    return JSON.parse(row?.v ?? '{}') as Record<string, unknown>;
+    return { value: JSON.parse(raw || '{}') as Record<string, unknown>, raw };
   } catch {
-    return {};
+    return { value: {}, raw };
   }
+}
+
+/** 读 kv 'setting' 存储态 JSON（解析失败视为空对象） */
+async function readSettingRaw(db: D1b): Promise<Record<string, unknown>> {
+  return (await readSettingEntry(db)).value;
+}
+
+/**
+ * setting 整包 CAS 写入：以读到的原始 JSON 串做条件，仅当库里仍是该版本才提交。
+ * 一条 INSERT ... ON CONFLICT DO UPDATE ... WHERE 同时覆盖「首次无行」与「并发写冲突」，
+ * meta.changes=0 表示有人先写，调用方须放弃本次写入并返回冲突提示。
+ */
+async function writeSettingCas(db: D1b, expectedRaw: string, next: Record<string, unknown>): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `INSERT INTO bbs_kv (k,v,expiry) VALUES ('setting', ?, 0)
+       ON CONFLICT(k) DO UPDATE SET v=excluded.v, expiry=0 WHERE bbs_kv.v=?`,
+    )
+    .bind(JSON.stringify(next), expectedRaw)
+    .run();
+  return Number((res.meta as { changes?: number } | undefined)?.changes ?? 1) > 0;
+}
+
+/** CAS 失败统一返回可重试的业务错误（前端提示刷新后重填） */
+function settingConflict(t: ApiT): never {
+  throw new AppError(Code.VALIDATION_ERROR, t('admin.settingConflict'));
 }
 
 /* ---------------- 站点 Logo / Favicon 上传（base64 提交 → 落盘 R2 site/） ---------------- */
@@ -282,7 +309,7 @@ async function putSiteIcon(c: Ctx, kind: SiteIconKind) {
   const { db, cache } = core(c);
   const t = c.get('t');
   const input = await readJson(c);
-  const cur = await readSettingRaw(db);
+  const cur = await readSettingEntry(db);
   const field = SITE_ICON_FIELDS[kind];
   const bucket = filesBucket(c.env);
 
@@ -306,7 +333,7 @@ async function putSiteIcon(c: Ctx, kind: SiteIconKind) {
 
   // 换格式（png→jpg）/ 换尺寸方案时清掉旧对象，不留孤儿；同 key 覆盖写无需删
   const stale = new Set<string>();
-  const oldKey = siteIconR2Key(String(cur[field] ?? ''));
+  const oldKey = siteIconR2Key(String(cur.value[field] ?? ''));
   if (oldKey && !writes.some((w) => w.key === oldKey)) stale.add(oldKey);
   if (kind === 'favicon') {
     for (const size of FAVICON_SIZES) {
@@ -314,16 +341,16 @@ async function putSiteIcon(c: Ctx, kind: SiteIconKind) {
       if (!writes.some((w) => w.key === k)) stale.add(k);
     }
   }
-  if (stale.size) await bucket.delete([...stale]).catch(() => undefined);
+  // 先写新对象（旧图不动）：任一失败直接抛出，旧图与旧设置保持原样
   await Promise.all(
     writes.map((w) => bucket.put(w.key, w.bytes, { httpMetadata: { contentType: SITE_ICON_MIME[w.ext] } })),
   );
 
-  const next = { ...cur, [field]: `/files/${writes[0]!.key}?v=${Math.floor(Date.now() / 1000)}` };
-  await db
-    .prepare('REPLACE INTO bbs_kv (k,v,expiry) VALUES (?,?,0)')
-    .bind('setting', JSON.stringify(next))
-    .run();
+  const next = { ...cur.value, [field]: `/files/${writes[0]!.key}?v=${Math.floor(Date.now() / 1000)}` };
+  // 再 CAS 提交设置：并发有人改过 setting 时本次不覆盖，新对象留作孤儿由 site/ 前缀 GC 回收
+  if (!(await writeSettingCas(db, cur.raw, next))) settingConflict(t);
+  // 最后才删旧对象：R2 删除失败不影响新图生效，残留对象由 GC 兜底
+  if (stale.size) await bucket.delete([...stale]).catch(() => undefined);
   await cache.del('setting'); // 前台 bootstrap / SEO 读路径下次即取新值
   return ok(c, t('common.saved'), { data: next });
 }
@@ -332,24 +359,22 @@ async function putSiteIcon(c: Ctx, kind: SiteIconKind) {
 async function deleteSiteIcon(c: Ctx, kind: SiteIconKind) {
   const { db, cache } = core(c);
   const t = c.get('t');
-  const cur = await readSettingRaw(db);
+  const cur = await readSettingEntry(db);
   const field = SITE_ICON_FIELDS[kind];
-  const oldKey = siteIconR2Key(String(cur[field] ?? ''));
+  const oldKey = siteIconR2Key(String(cur.value[field] ?? ''));
   /* favicon 的三档产物都要清：只删 favicon_url 指向的那一张，另两档会变成孤儿对象，
      被存储维护按 site/ 前缀回收前一直是可访问的残留。 */
   const keys = [
     ...(oldKey ? [oldKey] : []),
     ...(kind === 'favicon' ? FAVICON_SIZES.map(faviconKey) : []),
   ];
+  const next = { ...cur.value, [field]: '' };
+  // 先 CAS 清设置再删对象：并发写冲突时不删图，避免抹掉别人刚上传的图标
+  if (!(await writeSettingCas(db, cur.raw, next))) settingConflict(t);
   if (keys.length)
     await filesBucket(c.env)
       .delete(keys)
       .catch(() => undefined);
-  const next = { ...cur, [field]: '' };
-  await db
-    .prepare('REPLACE INTO bbs_kv (k,v,expiry) VALUES (?,?,0)')
-    .bind('setting', JSON.stringify(next))
-    .run();
   await cache.del('setting');
   return ok(c, t('admin.iconReset'), { data: next });
 }
@@ -366,10 +391,10 @@ export function adminRoutes(): Hono<ReadEnv> {
     const { db, cache } = core(c);
     const t = c.get('t');
     const input = await readJson(c);
-    const cur = await readSettingRaw(db);
-    const next = validate(input, cur, t);
-    const json = JSON.stringify(next);
-    await db.prepare('REPLACE INTO bbs_kv (k,v,expiry) VALUES (?,?,0)').bind('setting', json).run();
+    const cur = await readSettingEntry(db);
+    const next = validate(input, cur.value, t);
+    // CAS：并发保存不同字段时后写者拿不到 changes=1，直接报冲突而非静默覆盖
+    if (!(await writeSettingCas(db, cur.raw, next))) settingConflict(t);
     await cache.del('setting'); // L1 失效，前台下次读取即取新值（§5.3 零部署生效）
     return ok(c, t('common.saved'), { data: next });
   });

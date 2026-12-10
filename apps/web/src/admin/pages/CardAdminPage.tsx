@@ -234,6 +234,9 @@ export function CardAdminPage() {
           }
         >
           <Alert tone="warn">{t('card_plaintext_warn', '明文卡号仅在生成时返回一次，刷新或离开页面后不可再查看，请立即复制保存。')}</Alert>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t('card_redeem_guide', '用户兑换入口：前台头像菜单或个人中心 →「卡密兑换」，输入卡密直接开通会员，无需下单。')}
+          </p>
           <Textarea
             readOnly
             className="h-48 font-mono text-sm"

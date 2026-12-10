@@ -86,6 +86,9 @@ export function decorateImages(html: string): string {
   if (!html || html.indexOf('<img') < 0) return html;
   let out = '';
   let i = 0;
+  /* B2 LCP：正文第一张图是最大的内容绘制候选，不能 lazy（lazy 会推迟加载拖慢 LCP）。
+   * 只对第一张生效，其余仍强制 lazy；首图补 fetchpriority=high 提示浏览器优先取。 */
+  let seen = 0;
   for (;;) {
     const start = html.indexOf('<img', i);
     if (start < 0) return out + html.slice(i);
@@ -98,7 +101,9 @@ export function decorateImages(html: string): string {
     }
     const end = tagEndOf(html, start + 4);
     if (end < 0) return out + html.slice(i); // 未闭合：不做任何加工，原样返回
-    out += html.slice(i, start) + `<img${imgAttrs(html.slice(start + 4, end))}>`;
+    const isFirst = seen === 0;
+    seen++;
+    out += html.slice(i, start) + `<img${imgAttrs(html.slice(start + 4, end), isFirst)}>`;
     i = end + 1;
   }
 }
@@ -118,17 +123,81 @@ function tagEndOf(html: string, from: number): number {
   return -1;
 }
 
-/** 属性串 → 补上缺失的 lazy/async（保留原属性与自闭合写法） */
-function imgAttrs(attrs: string): string {
+/**
+ * B1 srcset：本站附件预览链接（/api/attachments/{aid}/preview）补 400w/800w 两档，
+ * 让浏览器按屏选图，小屏不再下载 1600px 原图。已有 srcset 不覆盖；非本站链接原样返回。
+ */
+function withSrcset(attrs: string): string {
+  if (/\ssrcset\s*=/i.test(attrs)) return attrs;
+  const m = /\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+  const src = m?.[1] ?? m?.[2] ?? m?.[3] ?? '';
+  const am = src.match(/\/api\/attachments\/(\d+)\/preview/);
+  if (!am) return attrs;
+  const base = src.split('?')[0]!;
+  const srcset = `${base}?t=1 400w, ${base}?w=800 800w, ${base} 1600w`;
+  return `${attrs} srcset="${srcset}" sizes="(max-width: 800px) 100vw, 800px"`;
+}
+
+/** 属性串 → 补上缺失的 lazy/async（保留原属性与自闭合写法）；首图改 eager + fetchpriority=high */
+function imgAttrs(attrs: string, isFirst = false): string {
   const hasLoading = /\sloading\s*=/i.test(attrs);
   const hasDecoding = /\sdecoding\s*=/i.test(attrs);
-  if (hasLoading && hasDecoding) return attrs;
+  const hasPriority = /\sfetchpriority\s*=/i.test(attrs);
+  const withSizes = withSrcset(attrs);
+  if (withSizes !== attrs) {
+    // 已追加 srcset：以新属性串为基线继续补 lazy/decoding/priority
+    return imgAttrsCore(withSizes, isFirst, hasLoading, hasDecoding, hasPriority);
+  }
+  return imgAttrsCore(attrs, isFirst, hasLoading, hasDecoding, hasPriority);
+}
+
+function imgAttrsCore(attrs: string, isFirst: boolean, hasLoading: boolean, hasDecoding: boolean, hasPriority: boolean): string {
   const selfClose = /\/\s*$/.test(attrs);
   const body = selfClose ? attrs.replace(/\/\s*$/, '').replace(/\s+$/, '') : attrs;
   let extra = '';
+  if (isFirst) {
+    // 首图：覆盖用户/旧数据带入的 lazy，确保 LCP 图不被推迟；decoding 保持 async 不阻塞解析
+    if (hasLoading) {
+      extra += ''; // loading 已在 body 中，下面统一替换
+    } else {
+      extra += ' loading="eager"';
+    }
+    if (!hasDecoding) extra += ' decoding="async"';
+    if (!hasPriority) extra += ' fetchpriority="high"';
+    const merged = `${body}${extra}`;
+    const patched = hasLoading ? merged.replace(/\sloading\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, ' loading="eager"') : merged;
+    return `${patched}${selfClose ? ' /' : ''}`;
+  }
+  if (hasLoading && hasDecoding) return attrs;
   if (!hasLoading) extra += ' loading="lazy"';
   if (!hasDecoding) extra += ' decoding="async"';
   return `${body}${extra}${selfClose ? ' /' : ''}`;
+}
+
+/**
+ * B1 视频懒加载：写时定稿给正文 <iframe> 强制补 loading="lazy"（绕过 sanitize 白名单限制，
+ * 用户不能传 eager）。复用 tagEndOf 的引号感知，幂等；<video> 已有 preload="metadata"，不动。
+ */
+export function decorateMedia(html: string): string {
+  if (!html || html.indexOf('<iframe') < 0) return html;
+  let out = '';
+  let i = 0;
+  for (;;) {
+    const start = html.indexOf('<iframe', i);
+    if (start < 0) return out + html.slice(i);
+    const after = html.charAt(start + 7);
+    if (after && /[\w-]/.test(after)) {
+      out += html.slice(i, start + 7);
+      i = start + 7;
+      continue;
+    }
+    const end = tagEndOf(html, start + 7);
+    if (end < 0) return out + html.slice(i);
+    const attrs = html.slice(start + 7, end);
+    const patched = /\sloading\s*=/i.test(attrs) ? attrs : `${attrs} loading="lazy"`;
+    out += html.slice(i, start) + `<iframe${patched}>`;
+    i = end + 1;
+  }
 }
 
 interface MessageInput {
@@ -156,6 +225,6 @@ export function postMessageFmt(input: MessageInput, gid: number, quoteHtml = '')
   else if (input.doctype === 1) fmt = xnTxtToHtml(message);
 
   if ((input.quotepid ?? 0) > 0) fmt = quoteHtml + fmt;
-  /* 图片属性在定稿最后一步补：引用块里的图同样生效，且不依赖前端编辑器是否带属性 */
-  return { message, message_fmt: decorateImages(fmt) };
+  /* 图片/视频属性在定稿最后一步补：引用块里的图同样生效，且不依赖前端编辑器是否带属性 */
+  return { message, message_fmt: decorateMedia(decorateImages(fmt)) };
 }

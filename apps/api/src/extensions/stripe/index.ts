@@ -310,9 +310,16 @@ async function refund(order: PayOrder, cfg: StripeCfg): Promise<{ ok: boolean; r
     paymentIntent = sj.payment_intent ?? '';
   }
   if (!paymentIntent) return { ok: false, reason: 'pay.refundNoTarget' };
+  // 通道侧幂等：同一订单的重复退款请求由 Stripe 去重（最多 255 个可打印 ASCII 字符）。
+  // 与 core/payment/orchestrator 的订单级在途占位互补：后者挡同 isolate 并发，此键挡跨 isolate 重试。
+  const idempotencyKey = `refund:${order.orderNo}`.replace(/[^\x21-\x7E]/g, '_').slice(0, 255);
   const res = await fetch(`${base}/v1/refunds`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${cfg.secretKey}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: {
+      Authorization: `Bearer ${cfg.secretKey}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Idempotency-Key': idempotencyKey,
+    },
     body: form({ 'payment_intent': paymentIntent }),
   });
   return res.ok ? { ok: true } : { ok: false, reason: 'pay.refundRejected' };

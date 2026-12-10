@@ -20,6 +20,7 @@ import type { ExtensionApi, ExtensionCtx, ExtensionModule } from '../core/extens
 import { createApiT } from '../core/i18n';
 import { L } from '../core/i18n';
 import { escAttr } from '../core/fmt';
+import { localizedSetting, siteTitleOf } from '@freeidx/shared';
 import { CRON_DAILY } from '../core/cron-schedule';
 
 /** 站点验证文件名白名单（防路径穿越，仅允许安全字符）；schema 的 verifyFiles.keyPattern 与此同源 */
@@ -106,6 +107,10 @@ function isoDate(sec: number | string): string {
 /** sitemap 边缘缓存 TTL（与响应头 max-age 一致；新主题另由 seo 主动推送 cron 即时提交，不依赖 sitemap 时效） */
 const SITEMAP_TTL = 3600;
 
+/** RSS 输出条数上限（D1 单次扫描受控；与 sitemap 同口径只读游客可见版块 + 已过审主题） */
+const FEED_LIMIT = 30;
+const FEED_TTL = 1800;
+
 /**
  * sitemap.xml（契约 ③ 路由）。
  * 全站同值文档（仅游客可读版块 + 已过审主题，与请求方无关）→ 直接吃边缘缓存：
@@ -139,13 +144,37 @@ async function sitemapXml(c: unknown): Promise<unknown> {
     entries.push({ loc: `${base}/forum/${f.fid}`, priority: '0.8' });
   }
   const rows = await db
-    .prepare<{ tid: number; last_date: number }>(
-      // tt_check：仅收录已过审主题（ok=1）
-      'SELECT tid,last_date FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000',
+    .prepare<{ tid: number; last_date: number; tags: string | null }>(
+      // tt_check：仅收录已过审主题（ok=1）；tags 顺带取回供聚合页收录，避免二次全表扫描
+      'SELECT tid,last_date,tags FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000',
     )
     .all();
   for (const r of rows.results) {
     entries.push({ loc: `${base}/thread/${r.tid}`, lastmod: isoDate(r.last_date), priority: '0.6' });
+  }
+  /* A 聚合页收录：已启用合集（有界）+ 热门标签（从上面的 tags 顺带统计，取前 100 个）。
+   * 标签 URL 走 encodeURIComponent，与前端 /tags/:tag 路由的 decodeTag 往返一致。
+   * 两者均为增量收录：查询失败（旧库无表 / 异常）时静默跳过，绝不让整份 sitemap 变 404。 */
+  try {
+    const cols = await db
+      .prepare<{ slug: string }>('SELECT slug FROM bbs_collection WHERE enabled = 1 ORDER BY sort ASC, id ASC LIMIT 100')
+      .all();
+    for (const col of cols.results) {
+      entries.push({ loc: `${base}/collections/${encodeURIComponent(col.slug)}`, priority: '0.7' });
+    }
+  } catch (err) {
+    console.warn('[seo] sitemap collections skipped:', err instanceof Error ? err.message : String(err));
+  }
+  const tagCounts = new Map<string, number>();
+  for (const r of rows.results) {
+    for (const raw of String(r.tags ?? '').split(',')) {
+      const tag = raw.trim();
+      if (tag) tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+    }
+  }
+  const topTags = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 100);
+  for (const [tag] of topTags) {
+    entries.push({ loc: `${base}/tags/${encodeURIComponent(tag)}`, priority: '0.7' });
   }
   const body = entries
     .map(
@@ -164,11 +193,148 @@ async function sitemapXml(c: unknown): Promise<unknown> {
   });
 }
 
-function headContribution(meta: PageMeta): void {
+/**
+ * RSS 2.0 订阅源（/feed.xml，A1）：最新已过审主题，仅游客可读版块（与 sitemap 同可见性口径）。
+ * 全站同值文档 → 走边缘缓存；带登录轨 Cookie 的请求跳过读缓存，保证站长自查即时可见。
+ * 描述用主题 brief 去标签纯文本，杜绝正文 HTML 直接入 XML。
+ */
+async function feedXml(c: unknown): Promise<unknown> {
+  const ctx = c as {
+    get: (k: string) => unknown;
+    req: { url: string; raw: { headers: { get: (name: string) => string | null } } };
+  };
+  if (!isPersonalRequest(ctx.req.raw.headers)) {
+    const hit = await edgeLookup(ctx.req.url, SHARED_UA);
+    if (hit) return hit;
+  }
+  const db = ctx.get('db') as D1b;
+  const cache = ctx.get('cache') as Cache;
+  const setting = await loadSetting(cache, db);
+  const base = canonicalBase(ctx, setting);
+  const [forumlist, grouplist] = await Promise.all([loadForumlist(cache, db), loadGrouplist(cache, db)]);
+  const visible = forumListAccessFilter(forumlist, 0, grouplist);
+  const fids = Object.values(visible).map((f) => Number(f.fid));
+  const site = siteTitleOf(localizedSetting(setting, setting.lang));
+  const rows = fids.length
+    ? await db
+        .prepare<{ tid: number; subject: string; summary: string | null; last_date: number; author: string }>(
+          `SELECT t.tid, t.subject, t.summary, t.last_date, u.username AS author
+           FROM bbs_thread t LEFT JOIN bbs_user u ON u.uid = t.uid
+           WHERE t.ok = 1 AND t.fid IN (${fids.map(() => '?').join(',')})
+           ORDER BY t.last_date DESC LIMIT ${FEED_LIMIT}`,
+        )
+        .bind(...fids)
+        .all()
+    : { results: [] as { tid: number; subject: string; summary: string | null; last_date: number; author: string }[] };
+  const items = rows.results
+    .map((r) => {
+      const link = `${base}/thread/${r.tid}`;
+      const title = String(r.subject ?? '').replace(/<[^>]*>/g, '');
+      const desc = String(r.summary ?? '').replace(/<[^>]*>/g, '').slice(0, 300);
+      const date = new Date(Number(r.last_date) * 1000).toUTCString();
+      return `<item><title>${escXml(title)}</title><link>${escXml(link)}</link><guid isPermaLink="true">${escXml(link)}</guid><pubDate>${date}</pubDate>${r.author ? `<author>${escXml(String(r.author))}</author>` : ''}<description>${escXml(desc)}</description></item>`;
+    })
+    .join('');
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel><title>${escXml(site)}</title><link>${escXml(base + '/')}</link><description>${escXml(String(setting.desc ?? ''))}</description><language>${escXml(setting.lang || 'zh-cn')}</language>${items}</channel></rss>`;
+  edgeStore(ctx.req.url, SHARED_UA, xml, FEED_TTL, maybeCtx(c), 'application/rss+xml; charset=utf-8');
+  return new Response(xml, {
+    status: 200,
+    headers: {
+      'content-type': 'application/rss+xml; charset=utf-8',
+      'cache-control': `public, max-age=${FEED_TTL}`,
+    },
+  });
+}
+
+/**
+ * A2/B1 动态 OG 分享图：按实体标题生成 1200×630 SVG。
+ * 路径三类：/og/{tid}.svg 主题（仅已过审）、/og/f{fid}.svg 版块、/og/u{uid}.svg 用户。
+ * 纯 SVG、零图像库依赖（Workers 无 canvas），爬虫抓 og:image 即可拿到带标题的封面。
+ * 标题经 XML 转义 + 长度夹取，杜绝注入与溢出；落款仅主题带作者，版块/用户留空。
+ */
+async function ogImage(c: unknown): Promise<unknown> {
+  const ctx = c as {
+    get: (k: string) => unknown;
+    req: { url: string; path?: string };
+  };
+  const m = /^\/og\/([fu]?)(\d+)\.svg$/.exec((ctx.req as { path?: string }).path ?? '');
+  if (!m) return new Response(null, { status: 404 });
+  const kind = m[1] || 't';
+  const id = Math.trunc(Number(m[2]));
+  if (id <= 0) return new Response(null, { status: 404 });
+  const db = ctx.get('db') as D1b;
+  let title = '';
+  let byline = '';
+  if (kind === 'f') {
+    const row = await db.prepare<{ name: string }>('SELECT name FROM bbs_forum WHERE fid = ?')
+      .bind(id).first<{ name: string }>();
+    if (!row) return new Response(null, { status: 404 });
+    title = String(row.name ?? '');
+  } else if (kind === 'u') {
+    const row = await db.prepare<{ username: string }>('SELECT username FROM bbs_user WHERE uid = ?')
+      .bind(id).first<{ username: string }>();
+    if (!row) return new Response(null, { status: 404 });
+    title = String(row.username ?? '');
+  } else {
+    const row = await db.prepare<{ subject: string; username: string }>(
+      'SELECT subject,username FROM bbs_thread WHERE tid = ? AND ok = 1',
+    ).bind(id).first<{ subject: string; username: string }>();
+    if (!row) return new Response(null, { status: 404 });
+    title = String(row.subject ?? '');
+    byline = String(row.username ?? '');
+  }
+  const cleanTitle = title.replace(/<[^>]*>/g, '').slice(0, 60);
+  // SVG 文本节点转义（escXml 覆盖 & < > " '）；按中文约 20 字/行折行
+  const lines: string[] = [];
+  for (let i = 0; i < cleanTitle.length; i += 20) lines.push(cleanTitle.slice(i, i + 20));
+  const textLines = lines
+    .map((l, i) => `<text x="90" y="${330 + i * 72}" font-size="52" font-weight="700" fill="#ffffff">${escXml(l)}</text>`)
+    .join('');
+  const bylineSvg = byline
+    ? `<text x="90" y="580" font-size="30" fill="#c9d6ef">${escXml(byline)}</text>`
+    : '';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b2a4a"/><stop offset="1" stop-color="#5b3fa8"/></linearGradient></defs><rect width="1200" height="630" fill="url(#g)"/><circle cx="1040" cy="120" r="220" fill="#ffffff" opacity="0.05"/><circle cx="140" cy="560" r="180" fill="#ffffff" opacity="0.05"/><text x="90" y="120" font-size="34" fill="#9fd8ff" font-weight="600">FreeIDX</text>${textLines}${bylineSvg}</svg>`;
+  return new Response(svg, {
+    status: 200,
+    headers: {
+      'content-type': 'image/svg+xml; charset=utf-8',
+      'cache-control': `public, max-age=${SITEMAP_TTL}`,
+    },
+  });
+}
+
+/** 契约 ⑤ head 贡献（导出便于结构化数据单测）：按页面类型给 meta 追加 OG/JSON-LD/head 片段 */
+export function headContribution(meta: PageMeta): void {
   const home = createApiT(meta.lang ?? 'zh-cn')('seo.home'); // 面包屑首项随站点语言
   const site = (meta.title || '').trim();
+  /* B3 hreflang：站内正文语言 = 站点语言（界面 10 语切换不改变正文，故不能宣称 10 个独立语言版本，
+   * 否则 alternate 全指向同一 URL 会被判为误导）。输出「内容语言 self + x-default」的最小正确集合，
+   * 与 <html lang> 同口径，爬虫据此识别默认语言版本。 */
+  const contentLang = (meta.lang || 'en-us').trim();
+  if (/^[a-z]{2}-[a-z]{2}$/i.test(contentLang)) {
+    meta.head.push(
+      `<link rel="alternate" hreflang="${escAttr(contentLang)}" href="${escAttr(meta.canonical)}">`,
+      '<link rel="alternate" hreflang="x-default" href="' + escAttr(meta.canonical) + '">',
+    );
+  }
   meta.og['og:title'] = meta.title;
   meta.og['og:url'] = meta.canonical;
+  /* A2/B1：动态 OG 分享图（SVG，按实体标题生成）。主题/版块/用户三类页各有专属封面，
+   * 其余页面（首页等）仍用站点 Logo 兜底。base 从 canonical 去掉末段路径得到，兼容多域名部署。 */
+  const ogBase = meta.canonical.replace(/\/(?:thread|forum|user)\/\d+.*$/, '');
+  const ogPath = meta.kind === 'thread' && meta.entity?.tid
+    ? `/og/${meta.entity.tid}.svg`
+    : meta.kind === 'forum' && meta.entity?.fid
+      ? `/og/f${meta.entity.fid}.svg`
+      : meta.kind === 'user' && meta.entity?.uid
+        ? `/og/u${meta.entity.uid}.svg`
+        : '';
+  if (ogPath) {
+    meta.og['og:image'] = `${ogBase}${ogPath}`;
+    meta.og['og:image:type'] = 'image/svg+xml';
+    meta.og['og:image:width'] = '1200';
+    meta.og['og:image:height'] = '630';
+  }
   meta.og['og:site_name'] = site;
   meta.og['og:type'] = meta.kind === 'thread' ? 'article' : meta.kind === 'user' ? 'profile' : 'website';
   const e = meta.entity;
@@ -180,32 +346,138 @@ function headContribution(meta: PageMeta): void {
       url: meta.canonical,
     });
   } else if (meta.kind === 'thread' && e?.tid) {
+    /* B4 增强：DiscussionForumPosting 补 author/interactionStatistic（评论数），
+     * BreadcrumbList 补版块层级（首页 → 版块 → 主题），字段缺失时省略而非填假值。 */
+    const author = (e as { username?: string }).username;
+    const replies = (e as { posts?: number }).posts;
+    const posting: Record<string, unknown> = {
+      '@context': 'https://schema.org',
+      '@type': 'DiscussionForumPosting',
+      headline: e.seoTitle || meta.title,
+      url: meta.canonical,
+      datePublished: e.lastDate ? new Date(e.lastDate * 1000).toISOString() : undefined,
+    };
+    if (author) posting.author = { '@type': 'Person', name: author };
+    if (typeof replies === 'number' && replies >= 0) {
+      posting.interactionStatistic = { '@type': 'InteractionCounter', interactionType: 'https://schema.org/CommentAction', userInteractionCount: Math.max(0, replies - 1) };
+    }
+    const crumbs: Record<string, unknown>[] = [
+      { '@type': 'ListItem', position: 1, name: home, item: meta.canonical.replace(/\/thread\/.*$/, '/') },
+    ];
+    const forumName = (e as { forumName?: string }).forumName;
+    const fid = e.fid;
+    if (forumName || (fid !== undefined && fid > 0)) {
+      crumbs.push({
+        '@type': 'ListItem',
+        position: 2,
+        name: forumName || String(fid),
+        item: meta.canonical.replace(/\/thread\/.*$/, fid ? `/forum/${fid}` : '/'),
+      });
+    }
+    crumbs.push({ '@type': 'ListItem', position: crumbs.length + 1, name: meta.title, item: meta.canonical });
+    meta.jsonLd.push(
+      posting,
+      { '@context': 'https://schema.org', '@type': 'BreadcrumbList', itemListElement: crumbs },
+    );
+    /* C1 富媒体结构化数据：正文里识别出的 FAQ 问答 / HowTo 步骤，各自独立输出一个 JSON-LD 节点。
+     * 候选由 seo core 在写时定稿 HTML 上提取后经 entity 透传；无候选时完全不输出，不影响默认文章页。 */
+    const faq = e.faq ?? [];
+    if (faq.length >= 2) {
+      meta.jsonLd.push({
+        '@context': 'https://schema.org',
+        '@type': 'FAQPage',
+        mainEntity: faq.map((q) => ({
+          '@type': 'Question',
+          name: q.name,
+          acceptedAnswer: { '@type': 'Answer', text: q.text },
+        })),
+      });
+    }
+    const howTo = e.howTo ?? [];
+    if (howTo.length >= 2) {
+      meta.jsonLd.push({
+        '@context': 'https://schema.org',
+        '@type': 'HowTo',
+        name: meta.title,
+        step: howTo.map((s, i) => ({
+          '@type': 'HowToStep',
+          position: i + 1,
+          name: s.name,
+          text: s.text,
+        })),
+      });
+    }
+  } else if (meta.kind === 'forum' && e?.fid !== undefined) {
+    /* B2 版块页结构化数据：CollectionPage（集合页）+ 面包屑。
+     * name 优先用版块名（core 侧已传 forumName），缺省回落 title，不填假值。 */
+    const forumName = (e as { forumName?: string }).forumName || e.seoTitle || meta.title;
     meta.jsonLd.push(
       {
         '@context': 'https://schema.org',
-        '@type': 'DiscussionForumPosting',
-        headline: e.seoTitle || meta.title,
+        '@type': 'CollectionPage',
+        name: forumName,
         url: meta.canonical,
-        datePublished: e.lastDate ? new Date(e.lastDate * 1000).toISOString() : undefined,
+        description: meta.description || undefined,
+        isPartOf: { '@type': 'WebSite', name: site, url: meta.canonical.replace(/\/forum\/.*$/, '/') },
       },
       {
         '@context': 'https://schema.org',
         '@type': 'BreadcrumbList',
         itemListElement: [
-          { '@type': 'ListItem', position: 1, name: home, item: meta.canonical.replace(/\/thread\/.*$/, '/') },
-          { '@type': 'ListItem', position: 2, name: meta.title, item: meta.canonical },
+          { '@type': 'ListItem', position: 1, name: home, item: meta.canonical.replace(/\/forum\/.*$/, '/') },
+          { '@type': 'ListItem', position: 2, name: forumName, item: meta.canonical },
         ],
       },
     );
-  } else if (meta.kind === 'forum' && e?.fid !== undefined) {
+  } else if (meta.kind === 'user' && e?.uid !== undefined) {
+    /* B2 用户页结构化数据：ProfilePage（个人页）。用户页 noindex，仍给结构化数据供站内富媒体工具消费。 */
+    const username = (e as { username?: string }).username;
     meta.jsonLd.push({
       '@context': 'https://schema.org',
-      '@type': 'BreadcrumbList',
-      itemListElement: [
-        { '@type': 'ListItem', position: 1, name: home, item: meta.canonical.replace(/\/forum\/.*$/, '/') },
-        { '@type': 'ListItem', position: 2, name: meta.title, item: meta.canonical },
-      ],
+      '@type': 'ProfilePage',
+      name: username || meta.title,
+      url: meta.canonical,
+      mainEntity: username ? { '@type': 'Person', name: username } : undefined,
     });
+  } else if (meta.kind === 'tag' || meta.kind === 'collection') {
+    /* A 聚合页结构化数据：CollectionPage + 两级面包屑（首页 → 标签/合集）。
+     * 名称取 seoTitle（core 侧已传标签名/合集名），缺省回落 title，不填假值。 */
+    const name = e?.seoTitle || meta.title;
+    const collectionPage: Record<string, unknown> = {
+      '@context': 'https://schema.org',
+      '@type': 'CollectionPage',
+      name,
+      url: meta.canonical,
+      description: meta.description || undefined,
+      isPartOf: { '@type': 'WebSite', name: site, url: meta.canonical.replace(/\/(?:tags|collections)\/.*$/, '/') },
+    };
+    /* C2：把该页主题条目列成 ItemList（挂 mainEntity），让爬虫识别集合内的具体条目。
+     * 条目由 core 侧查询后透传（tag 取 TOP50 / collection 取已启用合集 tids），无条目时省略该字段。 */
+    const items = e?.items ?? [];
+    if (items.length) {
+      const threadBase = meta.canonical.replace(/\/(?:tags|collections)\/.*$/, '/');
+      collectionPage.mainEntity = {
+        '@type': 'ItemList',
+        numberOfItems: items.length,
+        itemListElement: items.map((it, i) => ({
+          '@type': 'ListItem',
+          position: i + 1,
+          name: it.subject,
+          url: `${threadBase}thread/${it.tid}`,
+        })),
+      };
+    }
+    meta.jsonLd.push(
+      collectionPage,
+      {
+        '@context': 'https://schema.org',
+        '@type': 'BreadcrumbList',
+        itemListElement: [
+          { '@type': 'ListItem', position: 1, name: home, item: meta.canonical.replace(/\/(?:tags|collections)\/.*$/, '/') },
+          { '@type': 'ListItem', position: 2, name, item: meta.canonical },
+        ],
+      },
+    );
   }
 }
 
@@ -474,6 +746,8 @@ export const seoPlugin: ExtensionModule = {
   schema: SEO_SCHEMA,
   setup(api: ExtensionApi) {
     api.registerRoute('GET', '/sitemap.xml', sitemapXml);
+    api.registerRoute('GET', '/feed.xml', feedXml);
+    api.registerRoute('GET', '/og/*.svg', ogImage);
     api.registerRoute('GET', '*.htm', async (c) => {
       const ctx = c as {
         get: (k: string) => unknown;
@@ -486,7 +760,7 @@ export const seoPlugin: ExtensionModule = {
       return new Response(null, { status: 301, headers: { location: `${canonicalBase(ctx, setting)}${target}` } });
     });
     // {SITE_URL} 占位由核心 robots 路由请求期替换（装配引擎归核心）
-    api.contributeRobots(20, ['Sitemap: {SITE_URL}/sitemap.xml']);
+    api.contributeRobots(20, ['Sitemap: {SITE_URL}/sitemap.xml', 'Sitemap: {SITE_URL}/feed.xml']);
     api.contributeHead(headContribution);
     api.contributeBootstrap((ext) => {
       ext['seo'] = { sitemap: 1 };

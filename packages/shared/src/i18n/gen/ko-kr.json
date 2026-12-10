@@ -239,6 +239,7 @@
     "ai_provider_moka": "모카 ModelScope",
     "ai_provider_tianshu": "센스노바",
     "md_source_mode": "Markdown 소스",
-    "md_editor_mode": "리치 텍스트 편집"
+    "md_editor_mode": "리치 텍스트 편집",
+    "md_loading": "편집기 로드 중…"
   }
 }

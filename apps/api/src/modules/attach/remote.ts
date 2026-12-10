@@ -31,6 +31,10 @@ const D1_HEADROOM = 38;
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 3;
 const DOWNLOAD_CONCURRENCY = 3;
+/** DoH（DNS over HTTPS）JSON 端点：Workers 无同步 DNS 接口，用一次边缘子请求取 A/AAAA 记录 */
+const DOH_ENDPOINT = 'https://cloudflare-dns.com/dns-query';
+
+type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
 const IMG_TAG_RE = /<img\b[^>]*>/gi;
 const SRC_ATTR_RE = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
@@ -144,14 +148,31 @@ interface DownloadedImage {
 }
 
 /** 下载外链图片：手动跟随重定向（逐跳 SSRF 复检）、超时、体积上限、魔数确认类型 */
-async function downloadImage(raw: string): Promise<DownloadedImage | null> {
+export async function downloadImage(raw: string, fetchImpl: FetchLike = fetch): Promise<DownloadedImage | null> {
   let url = raw;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     if (!isSafeRemoteUrl(url)) return null;
-    const res = await fetch(url, {
+    // DNS 解析后复检：域名可能在解析时才指向 169.254.169.254 等内网地址。
+    // 每跳都做新鲜解析（不缓存），把 DNS 重绑定窗口压到「解析—请求」之间；
+    // HTTP 场景进一步把 host 固定为已校验 IP，HTTPS 因需保留 TLS SNI 只能复检。
+    const host = new URL(url).hostname;
+    const ips = await resolveSafeIps(host, fetchImpl);
+    if (!ips?.length) return null;
+    let target = url;
+    const targetUrl = new URL(url);
+    if (targetUrl.protocol === 'http:') {
+      const v4 = ips.find((ip) => !ip.includes(':'));
+      if (!v4) return null;
+      targetUrl.hostname = v4;
+      target = targetUrl.toString();
+    }
+    const res = await fetchImpl(target, {
       redirect: 'manual',
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      headers: { accept: 'image/png,image/jpeg,image/gif,image/bmp,image/webp;q=0.9,*/*;q=0.1' },
+      headers: {
+        accept: 'image/png,image/jpeg,image/gif,image/bmp,image/webp;q=0.9,*/*;q=0.1',
+        ...(target !== url ? { host } : {}),
+      },
     });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location');
@@ -284,6 +305,45 @@ export function isPrivateHost(hostname: string): boolean {
   }
   // 单标签主机名（内网短名）一律拒绝；公网域名必然含点
   return !host.includes('.');
+}
+
+/**
+ * DoH 解析后 IP 复检：A/AAAA 任一记录落在内网/保留段即整体拒绝（防域名指向元数据地址），
+ * 解析失败、无记录、返回非 IP 数据同样拒绝。字面量主机直接用原值判定，不浪费子请求。
+ * 不缓存解析结果：缓存期内域名改指向内网会造成放行窗口，每次请求都做新鲜解析。
+ */
+export async function resolveSafeIps(hostname: string, fetchImpl: FetchLike = fetch): Promise<string[] | null> {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (isPrivateHost(host)) return null;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    return isValidIpLiteral(host) ? [host] : null;
+  }
+  const answers = await Promise.all(
+    (['A', 'AAAA'] as const).map(async (type) => {
+      const res = await fetchImpl(`${DOH_ENDPOINT}?name=${encodeURIComponent(host)}&type=${type}`, {
+        headers: { accept: 'application/dns-json' },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { Answer?: { type: number; data: string }[] };
+      return data.Answer ?? [];
+    }),
+  );
+  if (answers.some((a) => a === null)) return null;
+  const ips = answers
+    .flatMap((a) => a ?? [])
+    .filter((a) => a.type === 1 || a.type === 28)
+    .map((a) => a.data.replace(/\.$/, ''));
+  if (!ips.length) return null;
+  if (ips.some((ip) => !isValidIpLiteral(ip) || isPrivateHost(ip))) return null;
+  return ips;
+}
+
+/** DoH 记录必须是合法 IP 字面量（A=IPv4 / AAAA=IPv6），拒绝 CNAME 误填与畸形数据 */
+function isValidIpLiteral(ip: string): boolean {
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) return ip.split('.').every((n) => Number(n) <= 255);
+  if (ip.includes(':')) return /^[0-9a-f:]+$/i.test(ip) && ip.includes(':');
+  return false;
 }
 
 /* ------------------------------- R2 落盘 ------------------------------- */

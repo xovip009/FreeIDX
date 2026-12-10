@@ -10,7 +10,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
-import { GroupId, AVAILABLE_LOCALES, NATIVE_LANG_NAMES, siteTitleOf } from '@freeidx/shared';
+import { GroupId, AVAILABLE_LOCALES, NATIVE_LANG_NAMES, forumIconOf, siteTitleOf } from '@freeidx/shared';
 import { useAuth } from '../../store/auth';
 import { useAuthModal } from '../../store/authModal';
 import { AuthModal } from '../../components/AuthModal';
@@ -26,10 +26,14 @@ import {
 import { Avatar } from '../../components/Avatar';
 import { Icon, isIconName, type IconName } from '../../components/icons';
 import { InsertCode, useInsertCodes } from '../../components/InsertCode';
+import { VisitStats } from '../../components/VisitStats';
+import { DisplayWatermark } from '../../components/DisplayWatermark';
 import { Button, cx } from '../../components/ui';
 import { useApplyTheme, useLight, useThemeMode } from '../../store/theme';
 import { ThemeSlot } from '../../lib/theme/slots';
 import { SiteLogo } from '../../components/SiteLogo';
+import { useMenuKeys } from '../../hooks/useMenuKeys';
+import { useOverlay } from '../../hooks/useOverlay';
 
 /**
  * 顶栏固定入口的图标配色：图标常驻彩色（不随激活/悬停变灰），与灰色文字形成层次。
@@ -215,22 +219,22 @@ function LangSwitch({ compact }: { compact?: boolean }) {
   const setPref = useLangPref((s) => s.setPref);
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       if (!ref.current?.contains(e.target as Node)) setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
     document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
+    return () => document.removeEventListener('mousedown', onDown);
   }, [open]);
+  // C3：方向键导航 + Esc 关闭回焦（原仅 Esc，无初始聚焦与方向键）
+  useMenuKeys(open, menuRef, triggerRef, () => setOpen(false));
   return (
     <div ref={ref} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         className={cx(
           'flex items-center justify-center text-[#6c757d] transition-colors hover:text-brand',
@@ -247,6 +251,7 @@ function LangSwitch({ compact }: { compact?: boolean }) {
       </button>
       {open && (
         <div
+          ref={menuRef}
           className="absolute right-0 top-[calc(100%+6px)] z-[1500] max-h-[70vh] w-44 overflow-y-auto rounded-md bg-card py-1 shadow-[0_3px_15px_rgba(90,97,105,0.1),0_2px_3px_rgba(90,97,105,0.2)]"
           role="menu"
         >
@@ -303,19 +308,17 @@ function UserMenu() {
   const signOut = useAuth((s) => s.signOut);
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       if (!ref.current?.contains(e.target as Node)) setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
     document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
+    return () => document.removeEventListener('mousedown', onDown);
   }, [open]);
+  useMenuKeys(open, menuRef, triggerRef, () => setOpen(false));
   if (!me) return null;
   const group = grouplist.find((g) => g.gid === me.gid);
   const progress =
@@ -328,6 +331,7 @@ function UserMenu() {
     [t('my_favorites'), '/me?s=favorites'],
     ...(light.headerGoldCount ? ([[t('my_credits'), '/me?s=credits']] as [string, string][]) : []),
     [t('vip_entry'), '/vip'],
+    [t('card_redeem_title'), '/vip#redeem'],
     [t('ranking_short'), '/rank'],
     [t('my_main_page'), `/user/${me.uid}`],
     ...(me.gid === GroupId.ADMIN ? ([[t('admin_backend'), '/admin']] as [string, string][]) : []),
@@ -335,6 +339,7 @@ function UserMenu() {
   return (
     <div ref={ref} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         className="flex items-center gap-1 rounded-full transition-opacity hover:opacity-85"
         aria-label={me.username}
@@ -347,6 +352,7 @@ function UserMenu() {
       </button>
       {open && (
         <div
+          ref={menuRef}
           className="absolute right-0 top-[calc(100%+8px)] z-[1500] w-[270px] overflow-hidden rounded-[8px] bg-card shadow-[0_3px_15px_rgba(90,97,105,0.1),0_2px_3px_rgba(90,97,105,0.2)]"
           role="menu"
         >
@@ -448,6 +454,8 @@ export function Layout({ children }: { children?: ReactNode }) {
   const light = useLight();
   useApplyTheme(light);
   const [drawer, setDrawer] = useState(false);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  useOverlay(drawer, () => setDrawer(false), drawerRef);
   const [kw, setKw] = useState('');
   /** bootstrap 失败后的自动重试计数与手动重试的进行中标记（见下方 effect / retryBootstrap） */
   const [autoTries, setAutoTries] = useState(0);
@@ -532,6 +540,7 @@ export function Layout({ children }: { children?: ReactNode }) {
   const homeActive = pathname === '/' || pathname.startsWith('/page');
   const discActive = pathname.startsWith('/discovery');
   const rankActive = pathname.startsWith('/rank');
+  const tagActive = pathname.startsWith('/tags');
   /* 自定义导航项：label 是默认名称，命中当前语言的 labels 则覆盖（后台「导航栏设置」可配）；
      icon 同样来自后台配置，渲染前按图标集白名单校验（历史数据/改名后的无效名 = 只显示名称） */
   const forumItems = navConfigured
@@ -577,6 +586,12 @@ export function Layout({ children }: { children?: ReactNode }) {
         light.bodyFontStyle === 2 && 'font-smiley',
       )}
     >
+      {/* D1 无障碍：跳到主内容（键盘 Tab 首项，聚焦后可见；跳转到下方 #body 主内容区） */}
+      <a href="#body" className="fi-skip-link">{t('skip_to_content')}</a>
+
+      {/* 存量正文图片的显示层水印（开关开时生效，见 components/DisplayWatermark） */}
+      <DisplayWatermark />
+
       {/* ============ #header：固定白色顶栏（blur 10.5px）============
           主题插槽：启用主题覆写 header 时整块（含移动端抽屉）由主题渲染，否则用下方简蓝实现。 */}
       <ThemeSlot name="header">
@@ -616,6 +631,7 @@ export function Layout({ children }: { children?: ReactNode }) {
                   />
                 ))}
                 <NavItem to="/rank" label={t('ranking_short')} active={rankActive} icon="trophy" />
+                <NavItem to="/tags" label={t('all_tags')} active={tagActive} icon="tag" />
                 {light.links.map((l) => (
                   <NavItem
                     key={`${l.name}-${l.url}`}
@@ -746,6 +762,7 @@ export function Layout({ children }: { children?: ReactNode }) {
                   />
                 ))}
                 <NavItem to="/rank" label={t('ranking_short')} active={rankActive} compact icon="trophy" />
+                <NavItem to="/tags" label={t('all_tags')} active={tagActive} compact icon="tag" />
               </nav>
               {light.darkMode && <ThemeSwitch />}
               <button
@@ -767,7 +784,13 @@ export function Layout({ children }: { children?: ReactNode }) {
                 onClick={() => setDrawer(false)}
                 aria-hidden="true"
               />
-              <div className="drawer-in absolute left-0 top-0 h-full w-[80%] max-w-[300px] overflow-y-auto bg-background p-4 shadow-[2px_0_20px_rgba(0,0,0,0.2)]">
+              <div
+                ref={drawerRef}
+                role="dialog"
+                aria-modal="true"
+                aria-label={t('forum_nav')}
+                className="drawer-in absolute left-0 top-0 h-full w-[80%] max-w-[300px] overflow-y-auto bg-background p-4 shadow-[2px_0_20px_rgba(0,0,0,0.2)]"
+              >
                 <div className="mb-3 flex items-center justify-between">
                   <span className="text-base font-bold tracking-tight text-brand">
                     {setting?.sitename || 'FreeIDX'}
@@ -836,6 +859,7 @@ export function Layout({ children }: { children?: ReactNode }) {
                         ? ([['atom', discLabel, '/discovery']] as [IconName, string, string][])
                         : []),
                       ['medal', t('ranking_short'), '/rank'],
+                      ['tag', t('all_tags'), '/tags'],
                       ['star', t('my_favorites'), '/me?s=favorites'],
                       ['bell', t('my_messages'), '/me?s=notices'],
                       ['user', t('my_home'), '/me'],
@@ -876,7 +900,7 @@ export function Layout({ children }: { children?: ReactNode }) {
                           />
                         ) : (
                           <span className="grid size-9 place-items-center rounded-full bg-lt-soft">
-                            <Icon name="folder" className="size-4 text-zh-grey" />
+                            <Icon name={forumIconOf(fname(f))} className="size-4 text-zh-grey" />
                           </span>
                         )}
                         {/* 宫格窄（4 列），长名称最多两行并断词，避免单行截断后无法辨认 */}
@@ -926,7 +950,8 @@ export function Layout({ children }: { children?: ReactNode }) {
       {/* 内容区：#body（padding-top:75px / 移动 3.93rem+二级行） */}
       <main
         id="body"
-        className="mx-auto w-full max-w-[1280px] flex-1 px-4 pb-8 pt-[100px] lg:pt-[83px] max-lg:pb-20"
+        tabIndex={-1}
+        className="mx-auto w-full max-w-[1280px] flex-1 px-4 pb-8 pt-[100px] lg:pt-[83px] max-lg:pb-20 focus:outline-none"
       >
         {children}
       </main>
@@ -936,7 +961,8 @@ export function Layout({ children }: { children?: ReactNode }) {
         <footer className="w-full bg-card py-4 text-[14px] text-lt-grey max-lg:pb-20">
           <div className="mx-auto w-full max-w-[1280px] px-4">
             <InsertCode html={insertCodes.footer_start_htm} />
-            <div className="flex flex-wrap items-start justify-between gap-4 max-sm:flex-col max-sm:items-center max-sm:text-center">
+            {/* B2 页脚两栏网格：左站点信息 / 右联系方式，移动端自动堆叠居中 */}
+            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-[minmax(0,1fr)_auto] max-sm:text-center">
               <div className="min-w-0">
                 {light.footerIconShow && (
                   <SiteLogo setting={setting} className="mb-2 block h-9 w-auto" />
@@ -955,7 +981,7 @@ export function Layout({ children }: { children?: ReactNode }) {
                   </p>
                 )}
               </div>
-              <div className="flex shrink-0 items-center gap-3">
+              <div className="flex shrink-0 items-center justify-center gap-3 sm:justify-end">
                 {contact.map((icon) => (
                   <span
                     key={icon}
@@ -1014,11 +1040,15 @@ export function Layout({ children }: { children?: ReactNode }) {
               ))}
               {light.themeCopyrightSwitch && (
                 <li className="text-xs text-lt-grey">
-                  © {new Date().getFullYear()} {setting?.sitename || 'FreeIDX'} · Powered by FreeIDX
+                  {/* 页脚版权文案后台可配（footer_copyright）；未配置回落动态默认（当前年份 + 站点名） */}
+                  {light.footerCopyright ||
+                    `© ${new Date().getFullYear()} ${setting?.sitename || 'FreeIDX'} ${t('powered_by_custom')}`}
                 </li>
               )}
             </ul>
             <InsertCode html={insertCodes.footer_footer_right_end_htm} />
+            {/* 自建访问统计：居中统计条（后台 footer_end 注入位保留但由本组件隐藏并接管展示） */}
+            <VisitStats />
           </div>
         </footer>
       </ThemeSlot>

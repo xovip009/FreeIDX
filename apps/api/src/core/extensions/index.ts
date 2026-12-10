@@ -50,7 +50,6 @@ export const ADMIN_CATALOG: ExtensionModule[] = [
   idxViewBoostModule,
   idxQuickReplyModule,
   idxInsertCodeModule,
-  aiProviderModule,
 ];
 
 /**

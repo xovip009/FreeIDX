@@ -11,7 +11,7 @@ const STORED = JSON.stringify({ sitename: 'FreeIDX', runlevel: 5, user_create_on
 function rules(): SqlRule[] {
   return [
     { test: /SELECT v FROM bbs_kv WHERE k = \?/, first: { v: STORED } },
-    { test: /REPLACE INTO bbs_kv/, rows: [] },
+    { test: /INSERT INTO bbs_kv \(k,v,expiry\)[\s\S]*ON CONFLICT/, rows: [], changes: 1 },
     { test: /SELECT v FROM bbs_cache/, first: null },
     { test: /REPLACE INTO bbs_cache/, rows: [] },
     { test: /DELETE FROM bbs_cache/, rows: [] },
@@ -57,9 +57,9 @@ describe('站点设置后台（T3-4 DoD）', () => {
     );
     const body = await jsonOf(res);
     expect(body.code).toBe(Code.OK);
-    const rep = calls.find((c) => /REPLACE INTO bbs_kv/.test(c.sql));
+    const rep = calls.find((c) => /INSERT INTO bbs_kv \(k,v,expiry\)[\s\S]*ON CONFLICT/.test(c.sql));
     expect(rep).toBeTruthy();
-    const written = JSON.parse(String(rep?.params[1])) as Record<string, unknown>;
+    const written = JSON.parse(String(rep?.params[0])) as Record<string, unknown>;
     expect(written.sitename).toBe('新站名');
     expect(written.runlevel).toBe(3);
     expect(written.user_create_on).toBe(1); // bool → 0/1
@@ -85,7 +85,7 @@ describe('站点设置后台（T3-4 DoD）', () => {
       env as never,
     );
     expect((await jsonOf(res)).code).toBe(Code.OK);
-    const written = JSON.parse(String(calls.find((c) => /REPLACE INTO bbs_kv/.test(c.sql))?.params[1])) as Record<string, unknown>;
+    const written = JSON.parse(String(calls.find((c) => /INSERT INTO bbs_kv \(k,v,expiry\)[\s\S]*ON CONFLICT/.test(c.sql))?.params[0])) as Record<string, unknown>;
     const nav = JSON.parse(String(written.nav)) as Record<string, unknown>[];
     expect(nav).toHaveLength(2);
     expect(nav[0]).toMatchObject({ label: '测试', icon: 'home', iconUrl: '/files/site/nav/a1b2c3.png', url: '/forum/1', sort: 0, on: 1 });
@@ -115,7 +115,7 @@ describe('站点设置后台（T3-4 DoD）', () => {
     expect(url).toMatch(/^\/files\/site\/nav\/[a-f0-9]+\.png$/);
     expect(r2.store.has(url.replace('/files/', ''))).toBe(true);
     // 图标直链由「导航栏设置」随 nav 保存，上传接口本身不碰 setting
-    expect(calls.some((c) => /REPLACE INTO bbs_kv/.test(c.sql))).toBe(false);
+    expect(calls.some((c) => /INSERT INTO bbs_kv \(k,v,expiry\)[\s\S]*ON CONFLICT/.test(c.sql))).toBe(false);
   });
 
   it('PUT nav-icon：非图片 data URL → VALIDATION_ERROR', async () => {
@@ -141,7 +141,7 @@ describe('站点设置后台（T3-4 DoD）', () => {
       env as never,
     );
     expect((await jsonOf(res)).code).toBe(Code.VALIDATION_ERROR);
-    expect(calls.some((c) => /REPLACE INTO bbs_kv/.test(c.sql))).toBe(false);
+    expect(calls.some((c) => /INSERT INTO bbs_kv \(k,v,expiry\)[\s\S]*ON CONFLICT/.test(c.sql))).toBe(false);
   });
 
   it('PUT：upload_max_size 负数 → VALIDATION_ERROR', async () => {
@@ -176,7 +176,7 @@ describe('站点设置后台（T3-4 DoD）', () => {
       'site/favicon-192.png',
       'site/favicon-32.png',
     ]);
-    const written = JSON.parse(String(calls.find((c) => /REPLACE INTO bbs_kv/.test(c.sql))?.params[1])) as Record<string, unknown>;
+    const written = JSON.parse(String(calls.find((c) => /INSERT INTO bbs_kv \(k,v,expiry\)[\s\S]*ON CONFLICT/.test(c.sql))?.params[0])) as Record<string, unknown>;
     expect(written.favicon_url).toMatch(/^\/files\/site\/favicon-32\.png\?v=\d+$/);
   });
 
@@ -195,5 +195,53 @@ describe('站点设置后台（T3-4 DoD）', () => {
     );
     expect((await jsonOf(res)).code).toBe(Code.OK);
     expect([...r2.store.keys()]).toEqual(['site/favicon.png']);
+  });
+
+  /* C3：整包 JSON 读-改-写曾让并发保存互相覆盖；CAS 以原始串为条件，changes=0 直接拒绝 */
+  it('CAS 冲突：并发保存不覆盖他人修改，返回校验错误', async () => {
+    const casSql = "INSERT INTO bbs_kv (k,v,expiry) VALUES ('setting', ?, 0) ON CONFLICT(k) DO UPDATE SET v=excluded.v, expiry=0 WHERE bbs_kv.v=?";
+    const rs: SqlRule[] = rules().map((r) =>
+      r.test.test('SELECT v FROM bbs_kv WHERE k = ?')
+        ? { ...r, first: { v: STORED } }
+        : r.test.test(casSql)
+          ? { ...r, changes: 0 }
+          : r,
+    );
+    const { env } = makeEnv(rs);
+    const res = await app.request(
+      '/api/admin/setting',
+      { method: 'PUT', headers: { cookie: `admin_at=${await token()}; csrf=t`, 'content-type': 'application/json', 'x-csrf-token': 't' }, body: JSON.stringify({ sitename: '覆盖者' }) },
+      env as never,
+    );
+    expect((await jsonOf(res)).code).toBe(Code.VALIDATION_ERROR);
+  });
+
+  it('PUT logo：新对象写失败时旧图保留且不做删除', async () => {
+    const storedWithLogo = JSON.stringify({ ...(JSON.parse(STORED) as Record<string, unknown>), logo_url: '/files/site/logo.png?v=1' });
+    const rs: SqlRule[] = rules().map((r) =>
+      r.test.test('SELECT v FROM bbs_kv WHERE k = ?') ? { ...r, first: { v: storedWithLogo } } : r,
+    );
+    const r2 = fakeR2();
+    await r2.put('site/logo.png', new Uint8Array([1]));
+    let deleted = false;
+    const failingR2 = {
+      ...r2,
+      put: async () => { throw new Error('R2 put failed'); },
+      delete: async (k: string | string[]) => { deleted = true; return r2.delete(k); },
+    };
+    const { db } = fakeD1Sql(rs);
+    const env = { JWT_SECRET: SECRET, SITE_URL: 'http://localhost', DB: db, CACHE: fakeKv(), FILES: failingR2 };
+    const res = await app.request(
+      '/api/admin/setting/logo',
+      {
+        method: 'PUT',
+        headers: { cookie: `admin_at=${await token()}; csrf=t`, 'content-type': 'application/json', 'x-csrf-token': 't' },
+        body: JSON.stringify({ data: `data:image/png;base64,${Buffer.from('new').toString('base64')}` }),
+      },
+      env as never,
+    );
+    expect((await jsonOf(res)).code).not.toBe(Code.OK);
+    expect(r2.store.has('site/logo.png')).toBe(true);
+    expect(deleted).toBe(false);
   });
 });

@@ -14,7 +14,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
-import { CONTENT_LANGS, CONTENT_LANG_NATIVE_NAMES, FORUM_LANG_UNRESTRICTED, type ContentLang } from '@freeidx/shared';
+import { CONTENT_LANGS, CONTENT_LANG_NATIVE_NAMES, FORUM_LANG_UNRESTRICTED, forumIconOf, type ContentLang } from '@freeidx/shared';
 import { createForum, getForums, updateForum, uploadForumIcon, deleteForumIcon } from '../api';
 import type { AccessInput, ForumInput, GroupFullRow } from '../types';
 import { NameI18nModal } from '../NameI18nModal';
@@ -232,11 +232,8 @@ export function ForumEditPage() {
       <PageTitle>{isNew ? t('admin_forum_add', '新增版块') : `${t('forum_edit', '编辑版块')} - ${form.name || routeFid}`}</PageTitle>
       {submit.flash && <Alert tone={submit.flash.tone}>{submit.flash.text}</Alert>}
 
-      <Card>
-        {/* 卡体第一行是卡内小标题「编辑 - 名称」，`margin:0` 去掉 h4 默认的 .5rem 下边距，故标题与首个字段之间无额外空隙 */}
-        <h4 className="mb-0 text-[1.1rem] font-normal leading-[1.2]">
-          {isNew ? t('admin_forum_add', '新增版块') : `${t('forum_edit', '编辑')} - ${form.name}`}
-        </h4>
+      {/* 标题走 Card 卡头（v2.6.10 吸顶），卡体从首个字段开始 */}
+      <Card title={isNew ? t('admin_forum_add', '新增版块') : `${t('forum_edit', '编辑')} - ${form.name}`}>
         <Field label={t('forum_name', '名称')} htmlFor="f-name">
           <Input id="f-name" value={form.name ?? ''} onChange={(e) => set('name', e.target.value)} />
         </Field>
@@ -345,14 +342,14 @@ export function ForumEditPage() {
         </Field>
         <Field
           label={t('forum_icon', '图标')}
-          hint={t('forum_icon_hint', '上传图片作为版块图标（png/jpg/gif/webp/bmp，≤1M）；未上传时前台使用内置默认图')}
+          hint={t('forum_icon_hint', '上传图片作为版块图标（png/jpg/gif/webp/bmp，≤1M）；未上传时按版块名称自动匹配内置图标')}
         >
           <div className="flex flex-wrap items-center gap-3">
             {iconUrl ? (
               <img src={iconUrl} alt={t('forum_icon_alt', '版块图标')} className="size-12 rounded object-contain" />
             ) : (
               <span className="grid size-12 place-items-center rounded bg-muted text-muted-2" title={t('forum_icon_default', '内置默认图')}>
-                <Icon name="folder" className="size-6" />
+                <Icon name={forumIconOf(form?.name)} className="size-6" />
               </span>
             )}
             {/* 自定义「选择文件」钮 + 隐藏原生控件：原生 file 控件文案随浏览器语言，不走站点 i18n */}

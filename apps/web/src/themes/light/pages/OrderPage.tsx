@@ -30,13 +30,24 @@ export function OrderPage() {
   const openAuth = useAuthModal((s) => s.openAuth);
   const qc = useQueryClient();
 
+  /**
+   * C1 轮询：paid 是中间态（markPaid 后还要 fulfillOrder），早期 3s 轮询可最快看到履约；
+   * 但服务端对账失败会永久停在 paid，此前页面每 3s 无限刷新且用户不知道在等什么。
+   * 现在：首分钟 3s → 之后 10s → 累计 10min 停止并给「对账中」提示 + 手动刷新入口。
+   */
+  const POLL_FAST_MS = 60_000;
+  const POLL_MAX_MS = 600_000;
+  const [pollStartedAt, setPollStartedAt] = useState(0);
+  const [pollExpired, setPollExpired] = useState(false);
   const q = useQuery({
     queryKey: ['order', no],
     queryFn: () => fetchOrder(no),
-    // paid 是中间态：markPaid 后还要 fulfillOrder 履约，失败会停在 paid 待对账补单。
-    // 只轮询 pending 会让「支付成功」提示出现后永远不再刷新，权益未生效也不自知。
-    refetchInterval: (query) =>
-      query.state.data?.status === 'pending' || query.state.data?.status === 'paid' ? 3000 : false,
+    refetchInterval: (query) => {
+      const s = query.state.data?.status;
+      if (s !== 'pending' && s !== 'paid') return false;
+      if (pollExpired || !pollStartedAt) return false;
+      return Date.now() - pollStartedAt > POLL_FAST_MS ? 10_000 : 3_000;
+    },
     enabled: Boolean(no),
   });
 
@@ -48,6 +59,19 @@ export function OrderPage() {
 
   const order = q.data;
   const status = order?.status;
+  const isPolling = status === 'pending' || status === 'paid';
+
+  useEffect(() => {
+    if (!isPolling) {
+      setPollStartedAt(0);
+      setPollExpired(false);
+      return;
+    }
+    setPollStartedAt(Date.now());
+    setPollExpired(false);
+    const timer = window.setTimeout(() => setPollExpired(true), POLL_MAX_MS);
+    return () => window.clearTimeout(timer);
+  }, [isPolling, no]);
 
   /* fulfilled 即权益生效（挂组/VIP 续期/积分在服务端同事务完成）：刷新登录态让组徽章/权益可见 */
   useEffect(() => {
@@ -219,6 +243,16 @@ export function OrderPage() {
             {(status === 'paid' || status === 'fulfilled') && (
               <Alert tone="success" icon="shield" className="mt-4">
                 {t('order_success')}
+              </Alert>
+            )}
+            {isPolling && pollExpired && (
+              <Alert tone="warning" icon="warning_circle" className="mt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>{t('order_reconciling_hint')}</span>
+                  <Button variant="outline" size="sm" loading={q.isFetching} onClick={() => void q.refetch()}>
+                    {t('order_refresh')}
+                  </Button>
+                </div>
               </Alert>
             )}
             {status === 'closed' && (

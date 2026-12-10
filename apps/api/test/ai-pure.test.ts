@@ -12,7 +12,12 @@ import {
   buildSystemPrompt,
   parseUpstreamSseLine,
   RATE_LIMIT_PER_MIN,
+  kvQuotaAllow,
+  aiCostReserve,
+  aiCostRelease,
 } from '../src/extensions/ai/pure';
+import { D1b } from '../src/core/db';
+import { fakeD1Sql } from './helpers/fake-d1';
 
 describe('rateLimitAllow', () => {
   beforeEach(() => resetAiCounters());
@@ -82,6 +87,56 @@ describe('dailyQuotaAllow / dailyQuotaIncrement', () => {
     dailyQuotaIncrement(7);
     expect(dailyQuotaUsed(7)).toBe(2);
     expect(dailyQuotaAllow(7, quota)).toBe(false);
+  });
+});
+
+describe('A4 D1 原子日配额 / 成本预留', () => {
+  /** 有状态 rate_counter：first() 即原子 UPSERT 的 RETURNING cnt */
+  function counterDb(initial = 0) {
+    let cnt = initial;
+    const { db } = fakeD1Sql([
+      {
+        test: /INSERT INTO bbs_rate_counter/,
+        first: (p: readonly unknown[]) => {
+          // atomicIncr 把 +1 写在 SQL 字面量（3 个 bind）；atomicAdd 把增量作第 4 个 bind
+          const amount = p[1] === 'ai_cost' ? Number(p[3] ?? 0) : 1;
+          cnt = amount < 0 ? Math.max(0, cnt + amount) : cnt + amount;
+          return { cnt };
+        },
+      },
+    ]);
+    return { db: new D1b(db as never), get value() { return cnt; } };
+  }
+  const kv = { get: async () => null, put: async () => undefined } as unknown as KVNamespace;
+
+  it('并发两次都读到 used=0：第二次拿到权威 cnt=2 被拒', async () => {
+    const { db } = counterDb();
+    // quota=1：第一次 cnt=1 放行，第二次 cnt=2 拒绝；KV 快照始终为空也不影响判定
+    expect(await kvQuotaAllow(kv, 7, 1, db)).toBe(true);
+    expect(await kvQuotaAllow(kv, 7, 1, db)).toBe(false);
+  });
+
+  it('quota<=0 不触碰计数器（不限）', async () => {
+    const { db, value } = counterDb();
+    expect(await kvQuotaAllow(kv, 7, 0, db)).toBe(true);
+    expect(value).toBe(0);
+  });
+
+  it('成本预留按实际账单校正，失败释放后计数归零', async () => {
+    const { db, value } = counterDb();
+    expect(await aiCostReserve(db, 7, 5)).toBe(5);
+    expect(await aiCostReserve(db, 7, 4)).toBe(9); // token 补差
+    await aiCostRelease(db, 7, 9); // 上游失败全额释放
+    expect(value).toBe(0);
+  });
+
+  it('旧 KV 调用方（未传 db）行为保持兼容', async () => {
+    const store = new Map<string, string>();
+    const legacyKv = {
+      get: async (k: string) => store.get(k) ?? null,
+      put: async (k: string, v: string) => void store.set(k, v),
+    } as unknown as KVNamespace;
+    expect(await kvQuotaAllow(legacyKv, 7, 1)).toBe(true);
   });
 });
 

@@ -5,15 +5,15 @@
  *  - 未登录点购买 → 登录弹窗（下单/收银台接口均需登录）。
  * 通道显示名按 id 映射词条（pay_provider_{id}），未知通道透出原始 id。
  */
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router';
 import { useState } from 'react';
-import { fetchPaymentProviders, fetchVipPlans, placeOrder, type PaymentProviderView, type VipPlan } from '../../../lib/api';
+import { fetchPaymentProviders, fetchVipPlans, placeOrder, redeemCardDirect, type PaymentProviderView, type VipPlan } from '../../../lib/api';
 import { apiErrorMessage } from '../../../lib/errors';
 import { useAuth } from '../../../store/auth';
 import { useAuthModal } from '../../../store/authModal';
 import { useT } from '../../../lib/i18n';
-import { Breadcrumb, Button, Card, cx } from '../../../components/ui';
+import { Alert, Breadcrumb, Button, Card, cx, inputCls } from '../../../components/ui';
 import { Icon } from '../../../components/icons';
 
 /** 分 → 元（2 位小数），币种以 ISO 代码展示（与后台订单口径一致） */
@@ -47,9 +47,16 @@ export function VipPage() {
   const navigate = useNavigate();
   const me = useAuth((s) => s.me);
   const openAuth = useAuthModal((s) => s.openAuth);
+  const refreshAuth = useAuth((s) => s.refresh);
+  const qc = useQueryClient();
   const [selectedProvider, setSelectedProvider] = useState<string>('');
   const [busyPlanId, setBusyPlanId] = useState(0);
   const [err, setErr] = useState('');
+  /* 卡密直达兑换：凭码一步开通，无需先下单 */
+  const [cardCode, setCardCode] = useState('');
+  const [cardBusy, setCardBusy] = useState(false);
+  const [cardOk, setCardOk] = useState('');
+  const [cardErr, setCardErr] = useState('');
 
   const plansQ = useQuery({ queryKey: ['vip-plans'], queryFn: fetchVipPlans });
   const providersQ = useQuery({ queryKey: ['payment-providers'], queryFn: () => fetchPaymentProviders() });
@@ -57,6 +64,32 @@ export function VipPage() {
   const plans = plansQ.data?.list ?? [];
   const providers = providersQ.data?.list ?? [];
   const effectiveProvider = selectedProvider || providers[0]?.id || '';
+
+  /** 凭卡密直接兑换：服务端反查套餐 → 建单 → 认领 → 履约，成功后刷新登录态 */
+  const redeemCard = async () => {
+    const code = cardCode.trim();
+    if (!code) return;
+    /* 直达兑换要求已登录：未登录先弹登录框，避免用户输完码才收到「请先登录」 */
+    if (!me) {
+      openAuth('login');
+      return;
+    }
+    setCardBusy(true);
+    setCardOk('');
+    setCardErr('');
+    try {
+      const r = await redeemCardDirect(code);
+      setCardCode('');
+      setCardOk(t('order_success'));
+      await refreshAuth();
+      void qc.invalidateQueries({ queryKey: ['vip-plans'] });
+      void r;
+    } catch (e) {
+      setCardErr(apiErrorMessage(e, t('operation_failed')));
+    } finally {
+      setCardBusy(false);
+    }
+  };
 
   const buy = async (plan: VipPlan) => {
     if (!me) {
@@ -145,6 +178,29 @@ export function VipPage() {
               </div>
             );
           })}
+        </div>
+
+        {/* 卡密直达兑换：拿到卡密的用户无需下单，输入即开通。
+            id=redeem 供头像菜单/个人中心的「卡密兑换」直达链接定位。 */}
+        <div id="redeem" className="mt-6 scroll-mt-20 rounded-[5px] border border-brand/30 bg-brand/5 px-4 py-4">
+          <p className="mb-1 font-bold">{t('card_redeem_title')}</p>
+          <p className="mb-3 text-sm text-muted-foreground">{t('card_redeem_hint')}</p>
+          {cardOk && <Alert tone="success" icon="shield" className="mb-3">{cardOk}</Alert>}
+          {cardErr && <p className="mb-3 rounded border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">{cardErr}</p>}
+          <div className="flex max-w-md gap-2">
+            <input
+              className={inputCls}
+              placeholder={t('order_redeem_placeholder')}
+              value={cardCode}
+              onChange={(e) => setCardCode(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void redeemCard();
+              }}
+            />
+            <Button variant="primary" loading={cardBusy} disabled={!cardCode.trim()} onClick={() => void redeemCard()}>
+              {t('order_redeem_submit')}
+            </Button>
+          </div>
         </div>
       </Card>
     </div>

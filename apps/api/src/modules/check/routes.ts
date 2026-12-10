@@ -28,6 +28,8 @@ import {
 import { revokeAffectedUids, revokeForPostDelete, threadRevokeEntries, upgradeGroupByCredits, upgradeGroupsByCredits } from '../../core/points';
 import { getExtensions } from '../../core/extensions';
 import { scheduleSeo } from '../seo/generate';
+import { buildReplyNoticeItems } from '../write/core';
+import { noticeStmts } from '../../core/notice';
 import { core, getExecCtx, patchRuntime, readJson, type ReadEnv } from '../shared';
 
 type Ctx = Context<ReadEnv>;
@@ -88,6 +90,24 @@ export function checkRoutes(): Hono<ReadEnv> {
     if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('check.fetchFailed'));
     const grouplist = await loadGrouplist(cache, db);
     if (!hasSeeCheck(grouplist[v.gid])) throw new AppError(Code.NO_PERMISSION, t('check.noPerm'));
+    const forumlist = await loadForumlist(cache, db);
+    const accessCtx = makeAccessCtx(v, forumlist, grouplist);
+    /**
+     * 审核（通过/拒绝）也必须落在有版务权的版块：see_check 只是「能进审核队列」的资格，
+     * 与真删分支的 allowdelete 守卫同口径，用 allowtop（置顶/关闭/精华）作为审核类操作权限位。
+     * 无权限抛 NO_PERMISSION，主题不存在抛 NOT_FOUND。
+     */
+    const fidOf = async (tid: number): Promise<number> => {
+      const th = await db
+        .prepare<{ fid: number }>('SELECT fid FROM bbs_thread WHERE tid = ?')
+        .bind(tid)
+        .first<{ fid: number }>();
+      if (!th) throw new AppError(Code.NOT_FOUND, t('common.threadNotFound'));
+      return Number(th.fid);
+    };
+    const assertCheckPerm = (fid: number): void => {
+      if (!forumAccessMod(accessCtx, fid, 'allowtop')) throw new AppError(Code.NO_PERMISSION, t('check.noPerm'));
+    };
 
     const b = await readJson<{ act: number; id: number; opt: number }>(c);
     const act = Number(b.act);
@@ -100,9 +120,9 @@ export function checkRoutes(): Hono<ReadEnv> {
     if (act === 0) {
       // 主题：check_set_thread_check（topic 与首帖同步置位；opt=-2 → 真删）
       if (opt === -2) {
-        const forumlist = await loadForumlist(cache, db);
-        await purgeThread(db, cache, c, id, grouplist, { ctx: makeAccessCtx(v, forumlist, grouplist) });
+        await purgeThread(db, cache, c, id, grouplist, { ctx: accessCtx });
       } else {
+        await assertCheckPerm(await fidOf(id));
         await db.batch([
           db.prepare('UPDATE bbs_thread SET ok = ? WHERE tid = ?').bind(opt, id) as unknown as Stmt,
           db.prepare('UPDATE bbs_post SET ok = ? WHERE tid = ? AND isfirst = 1').bind(opt, id) as unknown as Stmt,
@@ -120,8 +140,7 @@ export function checkRoutes(): Hono<ReadEnv> {
           .bind(id)
           .first<{ fid: number }>();
         if (!meta) throw new AppError(Code.NOT_FOUND, t('common.postNotFound'));
-        const forumlist = await loadForumlist(cache, db);
-        if (!forumAccessMod(makeAccessCtx(v, forumlist, grouplist), Number(meta.fid), 'allowdelete')) {
+        if (!forumAccessMod(accessCtx, Number(meta.fid), 'allowdelete')) {
           throw new AppError(Code.NO_PERMISSION, t('check.noPerm'));
         }
         const purge = await postPurgeStmts(db, id);
@@ -151,11 +170,20 @@ export function checkRoutes(): Hono<ReadEnv> {
           .bind(id)
           .first<{ tid: number; uid: number; ok: number; create_date: number }>();
         if (!p) throw new AppError(Code.NOT_FOUND, t('common.postNotFound'));
-        const stmts: Stmt[] = [
-          db.prepare('UPDATE bbs_post SET ok = ? WHERE pid = ? AND isfirst = 0').bind(opt, id) as unknown as Stmt,
-        ];
-        // 待审/被拒回帖过审 → 补主题反规范化列（发帖待审时未计入 posts/尾列；ok≠1 守卫幂等，重复通过不重复计数）。
-        // 尾列用 lastpid < pid 条件：仅当该回帖比当前尾部新才覆盖（乱序过审不回退尾部）。
+        // 回帖审核同样按所属主题版块校验（从已查出的 p.tid 取 fid），与主题分支同口径
+        await assertCheckPerm(await fidOf(Number(p.tid)));
+        /* A6：先以 CAS 翻转审核态（AND ok <> ?），只有真正改到目标态的审核员才能继续。
+         * 两名审核员都读到 ok=0 时，只有一条 changes=1；另一条整条放弃（不 posts+1、不通知）。 */
+        const flip = await db
+          .prepare('UPDATE bbs_post SET ok = ? WHERE pid = ? AND isfirst = 0 AND ok <> ?')
+          .bind(opt, id, opt)
+          .run();
+        if (Number(flip.meta?.changes ?? 0) === 0) {
+          // 已被他方审核到同一状态：幂等成功，不重复加分/通知
+          return ok(c, t('check.done'));
+        }
+        const stmts: Stmt[] = [];
+        // 待审/被拒回帖过审 → 补主题反规范化列；尾列仅当该回帖比当前尾部新才覆盖（乱序过审不回退尾部）。
         // lastusername 用标量子查询取回帖者当前用户名（SQLite 无 UPDATE JOIN；D1 支持，cronDaily 校准同款）。
         if (opt === 1 && Number(p.ok) !== 1) {
           stmts.push(
@@ -167,7 +195,15 @@ export function checkRoutes(): Hono<ReadEnv> {
           // 已过审回帖被拒绝/打回：同步回退主题回帖数，避免再次过审时二次 +1（拒绝→通过 = 虚增一条）
           stmts.push(db.prepare('UPDATE bbs_thread SET posts = MAX(0, posts - 1) WHERE tid = ?').bind(p.tid) as unknown as Stmt);
         }
-        await db.batch(stmts);
+        // B5 + A6：通知 INSERT 与 posts+1/尾列同批；WHERE NOT EXISTS 在数据库侧去重，避免并发重复触达。
+        if (opt === 1 && Number(p.ok) !== 1) {
+          try {
+            stmts.push(...noticeStmts(db, await buildReplyNoticeItems(db, id, t)));
+          } catch (e) {
+            console.warn('[check] reply notices failed (fail-soft):', e);
+          }
+        }
+        if (stmts.length) await db.batch(stmts);
       }
     } else {
       // 用户：check_set_user_check（opt=-2 → user_delete 级联）
@@ -224,6 +260,8 @@ export function checkRoutes(): Hono<ReadEnv> {
     if (!setting.recycle) throw new AppError(Code.NO_PERMISSION, t('check.recycleDisabled'));
     const grouplist = await loadGrouplist(cache, db);
     if (!hasSeeCheck(grouplist[v.gid])) throw new AppError(Code.NO_PERMISSION, t('check.recycleNoPerm'));
+    const forumlist = await loadForumlist(cache, db);
+    const accessCtx = makeAccessCtx(v, forumlist, grouplist);
 
     const b = await readJson<{ tid: number; opt: number }>(c);
     const tid = Number(b.tid);
@@ -235,10 +273,15 @@ export function checkRoutes(): Hono<ReadEnv> {
     if (opt === 1) {
       // recycle_thread_delete_true：彻底删除（thread_delete 级联 + 积分回扣 + R2 对象清理）
       // 与审核 opt=-2 同口径：需目标版块 allowdelete，see_check 本身不等于版务删除权
-      const forumlist = await loadForumlist(cache, db);
-      await purgeThread(db, cache, c, tid, grouplist, { ctx: makeAccessCtx(v, forumlist, grouplist) });
+      await purgeThread(db, cache, c, tid, grouplist, { ctx: accessCtx });
     } else {
-      // recycle_thread_recovery：恢复（主题与首帖 ok=1）
+      // recycle_thread_recovery：恢复（主题与首帖 ok=1）——同审核分支按目标版块 allowtop 校验
+      const th = await db
+        .prepare<{ fid: number }>('SELECT fid FROM bbs_thread WHERE tid = ?')
+        .bind(tid)
+        .first<{ fid: number }>();
+      if (!th) throw new AppError(Code.NOT_FOUND, t('common.threadNotFound'));
+      if (!forumAccessMod(accessCtx, Number(th.fid), 'allowtop')) throw new AppError(Code.NO_PERMISSION, t('check.noPerm'));
       await db.batch([
         db.prepare('UPDATE bbs_thread SET ok = ? WHERE tid = ?').bind(CheckStatus.NORMAL, tid) as unknown as Stmt,
         db.prepare('UPDATE bbs_post SET ok = ? WHERE tid = ? AND isfirst = 1').bind(CheckStatus.NORMAL, tid) as unknown as Stmt,

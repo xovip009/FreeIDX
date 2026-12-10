@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
-  # 供 deploy.yml 复用（单一门禁事实源）：生产发布必须先过本门禁
+  # 不在 main push 上单独触发：deploy.yml 已 workflow_call 复用本门禁，
+  # 双触发会让同一次 push 跑两遍 gates（耗时与 CI 额度翻倍）。
+  # 唯一门禁事实源：PR 走 pull_request，生产发布走 deploy 的 workflow_call。
   workflow_call:
 
 jobs:
@@ -18,6 +18,10 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # 门禁 0：版本单一真相源（web/api/shared/wrangler/sw.js 五处一致）
+      - run: pnpm version:check
+      # 门禁 0.5：seed.sql 幂等口径与关键表（此前 CI 从不校验种子，改坏只在首次上线暴露）
+      - run: pnpm seed:check
       # 门禁 1：类型检查
       - run: pnpm typecheck
       # 门禁 1.5：i18n 生成物与 PHP 源一致（T1-5，一次生成纳入 CI）
@@ -28,15 +32,29 @@ jobs:
       - name: D1 migrations dry-run
         working-directory: apps/api
         run: |
+          set -euo pipefail
           npx wrangler d1 create freeidx --local || true
           npx wrangler d1 migrations apply freeidx --local
       # 门禁 3.5：迁移终态与 schema.sql 快照必须逐对象一致（上方已全量 apply，assertNotPending 满足）
       - run: pnpm db:schema:check
+      # 门禁 3.6：真实本地 D1 执行核心业务 SQL（发帖列表/登录/支付落账/权限过滤/统计 UPSERT）。
+      # 此前业务 SQL 全靠 fake-d1 正则 mock，列名拼错只在生产暴露；本步骤在迁移后的真实 SQLite 上跑一遍。
+      # 独立临时 persist-to 目录，不连远端、不依赖上一步的 .wrangler 状态，Windows/Linux CI 同一路径。
+      - name: 真实 D1 业务 SQL 校验
+        working-directory: apps/api
+        run: pnpm db:sql:check
       # 门禁 4：lint
       - run: pnpm lint
+      # 门禁 5：前端构建（web 产物是 Worker assets 的输入，必须能独立产出）
+      - name: Build web
+        run: pnpm --filter @freeidx/web build
+        env:
+          VITE_TURNSTILE_SITEKEY: ${{ vars.TURNSTILE_SITEKEY }}
 
   deploy-preview:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    # main push 已不触发本 workflow（避免 gates 双跑），dry-run 改在 PR 上做；
+    # workflow_call（生产发布）由 deploy.yml 自己负责，不再重复 dry-run。
+    if: github.event_name == 'pull_request'
     needs: gates
     runs-on: ubuntu-latest
     steps:
@@ -59,4 +77,5 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: npx wrangler deploy --dry-run
-      # prod 发布为手动门禁（§13.4）：wrangler deploy --env prod 由人工触发
+      # prod 发布由 deploy.yml 负责：main push / 手动 workflow_dispatch 触发，且必须先过本门禁；
+      # 实际生产部署环境（含审批人）在 deploy.yml 的 environment: production 上配置。

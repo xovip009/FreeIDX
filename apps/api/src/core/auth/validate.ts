@@ -22,6 +22,14 @@ export function isUsername(x: string, t: ApiT = t0): string | null {
   return null;
 }
 
+/** 昵称（0037）：1–20 字符（按 Unicode 码点计，emoji 不被截断），允许空格/标点/emoji，禁控制字符与换行（防列表破版）。
+ *  与 username 的区别：昵称允许重复、可由本人随时修改，仅作显示名，不承担账号唯一标识。 */
+export function isNickname(x: string, t: ApiT = t0): string | null {
+  const len = [...x].length;
+  if (len < 1 || len > 20 || /[\u0000-\u001F\u007F]/.test(x)) return t('validate.nicknameInvalid');
+  return null;
+}
+
 export function isPassword(x: string, t: ApiT = t0): string | null {
   if (x.length === 0) return t('validate.passwordEmpty');
   if (x.length !== 32) return t('validate.passwordLength');

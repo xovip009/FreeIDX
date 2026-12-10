@@ -8,7 +8,7 @@
  *   GET /api/my/following|followers 关注/粉丝用户列表、GET /api/my/following-threads 关注动态流。
  */
 import { Hono, type Context } from 'hono';
-import { Code, PageSize, type ThreadListItem } from '@freeidx/shared';
+import { Code, PageSize, MIN_PASSWORD_SCORE, type ThreadListItem } from '@freeidx/shared';
 import { AppError, ok } from '../../middleware/envelope';
 import { loadViewer, loadGrouplist, loadForumlist, makeAccessCtx } from '../../core/loaders';
 import { threadListAccessFilter } from '../../core/access';
@@ -17,13 +17,16 @@ import { USER_PUBLIC_COLS, THREAD_LIST_COLS_T } from '../../core/db/columns';
 import { cursorCond } from '../../core/db/paginate';
 import { hashPassword, verifyClientPassword } from '../../core/auth';
 import { destroyUserSessions } from '../../core/auth/session';
-import { isPassword } from '../../core/auth/validate';
+import { isNickname, isPassword } from '../../core/auth/validate';
 import { loadExtConfig } from '../../core/ext-store';
 import { LIGHT_EXT_ID, parseLightConfig } from '../../extensions/light';
+import { looksLikeHtml, sniffImageExt } from '../attach/core';
 import type { Stmt } from '../../core/db';
 import type { Env } from '../../types/env';
 import type { ReadEnv } from '../shared';
 import { decodeBase64, intParam, avatarAutoOf } from '../shared';
+import { getSubscription, setSubscription } from '../digest/runner';
+import { getMailNotify, setMailNotify } from '../../core/mail-notify';
 
 type Ctx = Context<ReadEnv>;
 const AVATAR_MAX_BYTES = 40_000; // 头像字节上限
@@ -81,6 +84,9 @@ async function backfillAvatar(c: Ctx, uid: number, avatar: number): Promise<void
   else await q;
 }
 
+/** 头像允许的真实图片类型（与附件魔数识别口径一致；SVG/GIF/BMP 等一律拒收） */
+const AVATAR_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp']);
+
 async function persist(c: Ctx, uid: number, bytes: Uint8Array): Promise<Response> {
   const t = c.get('t');
   const db = c.get('db');
@@ -88,10 +94,21 @@ async function persist(c: Ctx, uid: number, bytes: Uint8Array): Promise<Response
   if (bytes.length > AVATAR_MAX_BYTES) {
     throw new AppError(Code.FORM_FILE_TOO_LARGE, t('my.avatarTooLarge'), { size: bytes.length });
   }
+  /* B2：头像走 /files/avatar/* 公开 immutable 直链，不能再无条件信客户端声明的 image/png。
+     先拒 HTML/脚本特征字节，再按魔数识别真实图片类型；非图片随机字节一律拒收。
+     R2 key 保持 avatar/{dir}/{uid}.png 兼容存量直链，但 Content-Type 用检测到的实际类型。 */
+  if (looksLikeHtml(bytes)) {
+    throw new AppError(Code.FORM_FILE_TYPE_NOT_ALLOWED, t('attach.badContent'));
+  }
+  const real = sniffImageExt(bytes);
+  if (!real || !AVATAR_IMAGE_EXTS.has(real)) {
+    throw new AppError(Code.FORM_FILE_TYPE_NOT_ALLOWED, t('attach.magicMismatch'));
+  }
+  const contentType = real === 'jpg' ? 'image/jpeg' : `image/${real}`;
   const key = avatarKey(uid);
   const ts = now();
   await (c.env as Env).FILES.put(key, bytes as unknown as ArrayBufferView, {
-    httpMetadata: { contentType: 'image/png' },
+    httpMetadata: { contentType },
   });
   // avatar_auto 置 '0'：自定义头像与预设头像互斥
   await db.prepare("UPDATE bbs_user SET avatar = ?, avatar_auto = '0' WHERE uid = ?").bind(ts, uid).run();
@@ -172,11 +189,17 @@ function longToIp(n: number): string {
   const x = n >>> 0;
   return `${(x >>> 24) & 255}.${(x >>> 16) & 255}.${(x >>> 8) & 255}.${x & 255}`;
 }
-/** 本地时刻格式 Y-n-j H:i */
+/**
+ * 北京时间（UTC+8）格式 Y-n-j H:i。
+ * 不能直接用 Date 的本地方法：Workers 运行时本地时区固定为 UTC，而测试/开发机是 Asia/Shanghai，
+ * 同一时间戳两处会差 8 小时（跨日边界甚至差一天）。统一用显式 +8 偏移后取 UTC 字段，
+ * 与 stats/core.ts、cache/edge-metrics.ts 的 dayStr 口径一致，且不受运行环境影响。
+ */
+const CN_TZ_OFFSET_MS = 8 * 3600_000;
 function lastDateFmt(ts: number): string {
-  const d = new Date(ts * 1000);
+  const d = new Date(ts * 1000 + CN_TZ_OFFSET_MS);
   const p = (v: number) => String(v).padStart(2, '0');
-  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return `${d.getUTCFullYear()}-${d.getUTCMonth() + 1}-${d.getUTCDate()} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
 }
 
 interface OnlineRow {
@@ -222,13 +245,19 @@ async function onlineList(c: Ctx): Promise<Response> {
     loadViewer(cache, db, c),
   ]);
   const showIp = v.gid === 1 || v.gid === 2;
+  /* A2：showIp 分支的响应含他人 ip_fmt 与完整 url，是**按 viewer 定制**的隐私数据。
+     core/cache/edge.ts 已把 /api/online 移出 PUBLIC_READONLY：带登录轨 Cookie 的请求
+     既不读也不写边缘共享键，缓存里只可能是游客副本（url 脱敏、无 ip_fmt）。 */
   const list = rows.map((o) => ({
     uid: Number(o.uid),
     gid: Number(o.gid),
     username: String(o.username),
     avatar: Number(o.avatar),
     fid: Number(o.fid),
-    url: String(o.url),
+    // B1：在线者正在浏览的 URL 属浏览隐私——普通用户只知「在版块 fid」，
+    // 完整 URL（含主题 tid）仅 gid 1/2 可见，与既有 ip 口径一致。脱敏在读出后按 viewer 做，
+    // 缓存里仍存原值供管理员读取，不污染缓存副本。
+    url: showIp ? String(o.url) : '',
     last_date: Number(o.last_date),
     last_date_fmt: lastDateFmt(Number(o.last_date)),
     ...(showIp ? { ip_fmt: longToIp(Number(o.ip)) } : {}),
@@ -269,6 +298,8 @@ async function meStats(c: Ctx): Promise<Response> {
       gid,
       group_name: grouplist[gid]?.name ?? '',
       username: String(u.username),
+      /** 可改显示名（0037）：空串时前端回落 username */
+      nickname: String(u.nickname ?? ''),
       email: String(u.email),
       avatar: Number(u.avatar),
       ...(avatarAuto ? { avatar_auto: avatarAuto } : {}),
@@ -297,9 +328,9 @@ async function changePassword(c: Ctx): Promise<Response> {
   const cache = c.get('cache');
   const v = await loadViewer(cache, db, c);
   if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
-  let b: { oldPassword?: string; newPassword?: string };
+  let b: { oldPassword?: string; newPassword?: string; passwordScore?: number };
   try {
-    b = await c.req.json<{ oldPassword?: string; newPassword?: string }>();
+    b = await c.req.json<{ oldPassword?: string; newPassword?: string; passwordScore?: number }>();
   } catch {
     throw new AppError(Code.VALIDATION_ERROR, t('common.invalidJson'));
   }
@@ -313,6 +344,13 @@ async function changePassword(c: Ctx): Promise<Response> {
   const np = String(b.newPassword ?? '');
   const perr = isPassword(np, t);
   if (perr) throw new AppError(Code.FORM_PASSWORD_MISMATCH, perr);
+  /** A3 口径对齐注册：前端上报明文强度分数时，后端要求整数且 >=1；缺失放行兼容老客户端 */
+  if (b.passwordScore !== undefined) {
+    const s = Number(b.passwordScore);
+    if (!Number.isInteger(s) || s < MIN_PASSWORD_SCORE || s > 3) {
+      throw new AppError(Code.VALIDATION_ERROR, t('auth.passwordWeak'));
+    }
+  }
   const stored = await hashPassword(np);
   await db
     .prepare('UPDATE bbs_user SET password = ?, salt = ?, token_version = token_version + 1 WHERE uid = ?')
@@ -323,6 +361,64 @@ async function changePassword(c: Ctx): Promise<Response> {
   await destroyUserSessions(db, v.uid);
   await cache.del(`user:${v.uid}`);
   return ok(c, t('my.passwordChanged'), { data: { uid: v.uid } });
+}
+
+/** POST /api/user/nickname：本人修改昵称（0037）
+ *  用户名为注册时确定的唯一标识，本接口无 username 写入路径；昵称可重复、1–20 字符。
+ *  不做 thread/post 反规范化回写（作者名仍按 username 展示，避免低频改名触发全站帖表写入），
+ *  用户资料页与后台列表按 uid 实时取新值；user:{uid} 缓存失效使下次 bootstrap 即见新昵称。 */
+async function saveNickname(c: Ctx): Promise<Response> {
+  const t = c.get('t');
+  const db = c.get('db');
+  const cache = c.get('cache');
+  const v = await loadViewer(cache, db, c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  let b: { nickname?: unknown };
+  try {
+    b = await c.req.json<{ nickname?: unknown }>();
+  } catch {
+    throw new AppError(Code.VALIDATION_ERROR, t('common.invalidJson'));
+  }
+  const nickname = String(b.nickname ?? '').trim();
+  const nerr = isNickname(nickname, t);
+  if (nerr) throw new AppError(Code.VALIDATION_ERROR, nerr);
+  await db.prepare('UPDATE bbs_user SET nickname = ? WHERE uid = ?').bind(nickname, v.uid).run();
+  await cache.del(`user:${v.uid}`);
+  return ok(c, t('my.nicknameSaved'), { data: { uid: v.uid, nickname } });
+}
+
+/** GET /api/my/digest-sub：查询当前用户的周报订阅状态 */
+async function digestSubGet(c: Ctx): Promise<Response> {
+  const v = await loadViewer(c.get('cache'), c.get('db'), c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, c.get('t')('common.pleaseLogin'));
+  return ok(c, 'ok', { data: { subscribed: await getSubscription(c.get('db'), v.uid) } });
+}
+
+/** PUT /api/my/digest-sub：开启/关闭周报订阅 {subscribed:boolean} */
+async function digestSubPut(c: Ctx): Promise<Response> {
+  const t = c.get('t');
+  const v = await loadViewer(c.get('cache'), c.get('db'), c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  const body = await c.req.json<{ subscribed?: unknown }>();
+  const subscribed = await setSubscription(c.get('db'), v.uid, Boolean(body.subscribed));
+  return ok(c, 'ok', { data: { subscribed } });
+}
+
+/** GET /api/my/mail-notify：即时邮件通知订阅状态（默认关） */
+async function mailNotifyGet(c: Ctx): Promise<Response> {
+  const v = await loadViewer(c.get('cache'), c.get('db'), c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, c.get('t')('common.pleaseLogin'));
+  return ok(c, 'ok', { data: { subscribed: await getMailNotify(c.get('db'), v.uid) } });
+}
+
+/** PUT /api/my/mail-notify：开启/关闭即时邮件 {subscribed:boolean} */
+async function mailNotifyPut(c: Ctx): Promise<Response> {
+  const t = c.get('t');
+  const v = await loadViewer(c.get('cache'), c.get('db'), c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  const body = await c.req.json<{ subscribed?: unknown }>();
+  const subscribed = await setMailNotify(c.get('db'), v.uid, Boolean(body.subscribed));
+  return ok(c, 'ok', { data: { subscribed } });
 }
 
 /** POST /api/favorites/:tid：收藏/取消收藏 toggle（A 组 A5，bbs_favorite 唯一键防重） */
@@ -394,6 +490,77 @@ export function toListItem(x: Record<string, unknown>): ThreadListItem & { creat
   };
 }
 
+/* ---------------- A3 收藏分组 ---------------- */
+
+/** GET /api/my/favorite-groups：分组列表 + 每组条数（一条聚合 SQL） */
+async function favoriteGroups(c: Ctx): Promise<Response> {
+  const t = c.get('t');
+  const db = c.get('db');
+  const v = await loadViewer(c.get('cache'), db, c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  const r = await db
+    .prepare<{ id: number; name: string; cnt: number }>(
+      'SELECT g.id,g.name,COUNT(f.tid) AS cnt FROM bbs_favorite_group g LEFT JOIN bbs_favorite f ON f.uid = g.uid AND f.group_id = g.id WHERE g.uid = ? GROUP BY g.id ORDER BY g.id',
+    )
+    .bind(v.uid)
+    .all();
+  return ok(c, 'ok', { data: { list: r.results.map((g) => ({ id: Number(g.id), name: String(g.name), count: Number(g.cnt) })) } });
+}
+
+/** POST /api/my/favorite-groups：建组（最多 20 个，重名 409） */
+async function favoriteGroupCreate(c: Ctx): Promise<Response> {
+  const t = c.get('t');
+  const db = c.get('db');
+  const v = await loadViewer(c.get('cache'), db, c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  const b = await c.req.json<{ name?: unknown }>();
+  const name = String(b.name ?? '').trim().slice(0, 30);
+  if (!name) throw new AppError(Code.VALIDATION_ERROR, t('my.groupNameRequired'));
+  const cnt = await db.prepare<{ c: number }>('SELECT COUNT(*) AS c FROM bbs_favorite_group WHERE uid = ?').bind(v.uid).first<{ c: number }>();
+  if (Number(cnt?.c ?? 0) >= 20) throw new AppError(Code.VALIDATION_ERROR, t('my.groupLimit'));
+  try {
+    const row = await db.prepare<{ id: number }>('INSERT INTO bbs_favorite_group (uid,name,create_date) VALUES (?,?,?) RETURNING id')
+      .bind(v.uid, name, now()).first<{ id: number }>();
+    return ok(c, t('my.groupSaved'), { data: { id: Number(row?.id ?? 0), name } });
+  } catch (e) {
+    if (/UNIQUE constraint failed/i.test(e instanceof Error ? e.message : String(e))) throw new AppError(Code.VALIDATION_ERROR, t('my.groupDuplicate'));
+    throw e;
+  }
+}
+
+/** DELETE /api/my/favorite-groups/:id：删组（组内收藏回落未分组，不删收藏本身） */
+async function favoriteGroupDelete(c: Ctx): Promise<Response> {
+  const t = c.get('t');
+  const db = c.get('db');
+  const v = await loadViewer(c.get('cache'), db, c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  const id = intParam(c.req.param('id'));
+  await db.batch([
+    db.prepare('UPDATE bbs_favorite SET group_id = 0 WHERE uid = ? AND group_id = ?').bind(v.uid, id) as unknown as Stmt,
+    db.prepare('DELETE FROM bbs_favorite_group WHERE uid = ? AND id = ?').bind(v.uid, id) as unknown as Stmt,
+  ]);
+  return ok(c, t('my.groupDeleted'), { data: { id } });
+}
+
+/** POST /api/my/favorites/:tid/group：把收藏归入某组（group_id=0 取消分组；带 uid 守卫防越权） */
+async function favoriteSetGroup(c: Ctx): Promise<Response> {
+  const t = c.get('t');
+  const db = c.get('db');
+  const v = await loadViewer(c.get('cache'), db, c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  const tid = intParam(c.req.param('tid'));
+  const b = await c.req.json<{ group_id?: unknown }>();
+  const gid = Math.max(0, Math.floor(Number(b.group_id) || 0));
+  if (gid > 0) {
+    const g = await db.prepare<{ id: number }>('SELECT id FROM bbs_favorite_group WHERE uid = ? AND id = ?').bind(v.uid, gid).first<{ id: number }>();
+    if (!g) throw new AppError(Code.NOT_FOUND, t('my.groupNotFound'));
+  }
+  const fav = await db.prepare<{ uid: number }>('SELECT uid FROM bbs_favorite WHERE uid = ? AND tid = ?').bind(v.uid, tid).first<{ uid: number }>();
+  if (!fav) throw new AppError(Code.NOT_FOUND, t('common.threadNotFoundOrDeleted'));
+  await db.prepare('UPDATE bbs_favorite SET group_id = ? WHERE uid = ? AND tid = ?').bind(gid, v.uid, tid).run();
+  return ok(c, t('my.groupSaved'), { data: { tid, group_id: gid } });
+}
+
 /** 「我收藏/我赞过的主题」通用查询：j 表 ∈ {bbs_favorite, bbs_like}，按联结表 rowid 倒序游标（版块权限过滤复用统一口径） */
 async function myJoinedThreadList(c: Ctx, table: 'bbs_favorite' | 'bbs_like', ridKey: string) {
   const t = c.get('t');
@@ -406,12 +573,15 @@ async function myJoinedThreadList(c: Ctx, table: 'bbs_favorite' | 'bbs_like', ri
   const size = PageSize.USER_THREAD_LIST;
   const before = intParam(c.req.query('before_rowid')) || undefined;
   const cur = cursorCond({ column: 'j.rowid', size, before, desc: true });
+  // A3 分组过滤：仅收藏表支持；0/未传 = 全部（兼容旧客户端）
+  const groupId = table === 'bbs_favorite' ? Math.max(0, Math.floor(Number(c.req.query('group_id')) || 0)) : 0;
+  const groupCond = groupId > 0 ? ' AND j.group_id = ?' : '';
   const r = await db
     .prepare<Record<string, unknown>>(
       `SELECT j.rowid AS ${ridKey}, ${THREAD_LIST_COLS_T} FROM ${table} j INNER JOIN bbs_thread t ON t.tid = j.tid
-       WHERE j.uid = ? AND t.ok = 1 ${cur.where} ${cur.order} LIMIT ?`,
+       WHERE j.uid = ? AND t.ok = 1${groupCond} ${cur.where} ${cur.order} LIMIT ?`,
     )
-    .bind(v.uid, ...cur.params, size)
+    .bind(v.uid, ...(groupId > 0 ? [groupId] : []), ...cur.params, size)
     .all();
   const raw = r.results;
   const list = threadListAccessFilter(ctx, raw.map(toListItem));
@@ -641,13 +811,65 @@ async function myFollowingStream(c: Ctx) {
   return ok(c, 'ok', { data: { list, size, nextCursor } });
 }
 
+/**
+ * D1 会话设备管理：列出本人会话（脱敏 sid 前缀 + 设备/最后活跃），支持踢出单个设备。
+ * sid 只回前 8 位（展示用），删除按完整 sid 入参；SQL 带 uid 守卫，无法踢他人会话。
+ */
+interface SessionRow { sid: string; uid: number; fid: number; url: string; ip: number; useragent: string; last_date: number }
+
+async function mySessions(c: Ctx): Promise<Response> {
+  const t = c.get('t');
+  const db = c.get('db');
+  const cache = c.get('cache');
+  const v = await loadViewer(cache, db, c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  const currentSid = c.req.header('cookie')?.match(/(?:^|;\s*)sid=([^;]+)/)?.[1] ?? '';
+  const rows = await db
+    .prepare<SessionRow>('SELECT sid,uid,fid,url,ip,useragent,last_date FROM bbs_session WHERE uid = ? ORDER BY last_date DESC LIMIT 50')
+    .bind(v.uid)
+    .all();
+  return ok(c, 'ok', {
+    data: {
+      list: (rows.results ?? []).map((r) => ({
+        short: String(r.sid).slice(0, 8),
+        current: String(r.sid) === currentSid,
+        url: String(r.url ?? '').slice(0, 120),
+        useragent: String(r.useragent ?? '').slice(0, 160),
+        last_date: Number(r.last_date) || 0,
+      })),
+    },
+  });
+}
+
+async function revokeSession(c: Ctx): Promise<Response> {
+  const t = c.get('t');
+  const db = c.get('db');
+  const cache = c.get('cache');
+  const v = await loadViewer(cache, db, c);
+  if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  const sid = c.req.param('sid') ?? '';
+  if (!/^[0-9a-f]{8,64}$/i.test(sid)) throw new AppError(Code.VALIDATION_ERROR, t('common.paramError'));
+  // 仅前缀展示给前端，删除需按前缀匹配：sid 是 32 位 hex，前 8 位足以唯一定位（碰撞概率可忽略），
+  // 且带 uid 守卫——无法用猜到的前缀删除他人会话。
+  const r = await db.prepare('DELETE FROM bbs_session WHERE uid = ? AND sid LIKE ?').bind(v.uid, `${sid}%`).run();
+  const n = Number(r.meta?.changes ?? 0);
+  if (!n) throw new AppError(Code.NOT_FOUND, t('common.noticeNotFound'));
+  await cache.del(`user:${v.uid}`);
+  return ok(c, 'ok');
+}
+
 export function myRoutes(): Hono<ReadEnv> {
   const app = new Hono<ReadEnv>();
   app.post('/api/me/avatar', updateAvatar);
   app.post('/api/my/avatar/preset', presetAvatar);
   app.post('/api/my/background', saveBackground);
   app.post('/api/user/password', changePassword);
+  app.post('/api/user/nickname', saveNickname);
   app.post('/api/favorites/:tid', toggleFavorite);
+  app.get('/api/my/favorite-groups', favoriteGroups);
+  app.post('/api/my/favorite-groups', favoriteGroupCreate);
+  app.delete('/api/my/favorite-groups/:id', favoriteGroupDelete);
+  app.post('/api/my/favorites/:tid/group', favoriteSetGroup);
   app.get('/api/my/favorites', myFavorites);
   app.get('/api/my/likes', myLikes);
   app.get('/api/my/following', (c) => followUsersOf(c, 'following', 0));
@@ -659,5 +881,11 @@ export function myRoutes(): Hono<ReadEnv> {
   app.post('/api/my/follow-dynamic', saveFollowDynamic);
   app.get('/api/online', onlineList);
   app.get('/api/me', meStats);
+  app.get('/api/my/digest-sub', digestSubGet);
+  app.put('/api/my/digest-sub', digestSubPut);
+  app.get('/api/my/mail-notify', mailNotifyGet);
+  app.put('/api/my/mail-notify', mailNotifyPut);
+  app.get('/api/my/sessions', mySessions);
+  app.delete('/api/my/sessions/:sid', revokeSession);
   return app;
 }

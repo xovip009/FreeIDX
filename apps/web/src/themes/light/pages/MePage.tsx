@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
+import { checkPasswordStrength } from '@freeidx/shared';
 import {
   apiGet,
   applyPresetAvatar,
@@ -10,6 +11,10 @@ import {
   deleteNotices,
   exchangeCredits,
   fetchMyFavorites,
+  fetchFavoriteGroups,
+  createFavoriteGroup,
+  deleteFavoriteGroup,
+  setFavoriteGroup,
   fetchMyFollowingStream,
   fetchMyLikes,
   fetchMyNotices,
@@ -22,7 +27,10 @@ import {
   getRankList,
   readAllNotices,
   readNotice,
+  fetchMySessions,
+  revokeMySession,
   saveBackground,
+  saveNickname,
   transferCredits,
   uploadAttachment,
   uploadAvatar,
@@ -31,11 +39,16 @@ import {
 import { apiErrorMessage } from '../../../lib/errors';
 import { posInt } from '../../../lib/params';
 import { fileToPngDataUrlResize } from '../../../lib/image';
-import { md5Hex } from '@freeidx/shared';
+import { levelOf, md5Hex } from '@freeidx/shared';
+import { themedAsset, themedBg } from '../../../lib/asset-url';
+import { fetchDigestSub, setDigestSub, downloadMyData, fetchMailNotify, setMailNotify } from '../../../lib/api';
 import { Avatar } from '../../../components/Avatar';
 import { Icon } from '../../../components/icons';
 import { FollowUserList } from '../../../components/FollowUserList';
+import { PmConversations } from '../../../components/PmConversations';
 import { Pagination } from '../../../components/Pagination';
+import { TaskPanel } from '../../../components/TaskPanel';
+import { MfaPanel } from '../../../components/MfaPanel';
 import { ThreadList } from '../../../components/ThreadList';
 import { UserReplyList } from '../../../components/UserReplyList';
 import { useCursorThreads } from '../../../hooks/useCursorThreads';
@@ -46,18 +59,20 @@ import { useLight, userBgImage } from '../../../store/theme';
 import { useT, useGroupName } from '../../../lib/i18n';
 import type { UserProfile } from './UserPage';
 
-type Tab = 'info' | 'password' | 'avatar' | 'background';
-type Section = 'profile' | 'threads' | 'replies' | 'favorites' | 'likes' | 'follow' | 'notices' | 'ranklist' | 'purchased' | 'credits' | 'points' | 'trade' | 'record' | 'vapply';
+type Tab = 'info' | 'password' | 'avatar' | 'background' | 'sessions' | 'mfa' | 'digest' | 'export';
+type Section = 'profile' | 'threads' | 'replies' | 'favorites' | 'likes' | 'follow' | 'notices' | 'ranklist' | 'purchased' | 'credits' | 'points' | 'trade' | 'record' | 'vapply' | 'tasks';
 
 /** 预设头像清单（0..56 共 57 张，与后端白名单 /avatars/0..56.png 一致） */
 const AVATAR_PRESETS = Array.from({ length: 57 }, (_v, i) => `/avatars/${i}.png`);
 
 /** 移动端横向菜单按钮（<lg；财富管理合并积分/交易/记录） */
-const MOBILE_NAV: { to: string; key: 'profile_short' | 'post' | 'my_replies' | 'credits_label' | 'ranking_short' | 'favorites_short' | 'messages_short' | 'verify_short' | 'my_follow' | 'my_likes'; match: (s: Section) => boolean }[] = [
+const MOBILE_NAV: { to: string; key: 'profile_short' | 'post' | 'my_replies' | 'purchased_label' | 'credits_label' | 'task_short' | 'ranking_short' | 'favorites_short' | 'messages_short' | 'verify_short' | 'my_follow' | 'my_likes'; match: (s: Section) => boolean }[] = [
   { to: '/me', key: 'profile_short', match: (s) => s === 'profile' },
   { to: '/me?s=threads', key: 'post', match: (s) => s === 'threads' },
   { to: '/me?s=replies', key: 'my_replies', match: (s) => s === 'replies' },
+  { to: '/me?s=purchased', key: 'purchased_label', match: (s) => s === 'purchased' },
   { to: '/me?s=credits', key: 'credits_label', match: (s) => s === 'credits' || s === 'points' || s === 'trade' || s === 'record' },
+  { to: '/me?s=tasks', key: 'task_short', match: (s) => s === 'tasks' },
   { to: '/me?s=ranklist', key: 'ranking_short', match: (s) => s === 'ranklist' },
   { to: '/me?s=favorites', key: 'favorites_short', match: (s) => s === 'favorites' },
   { to: '/me?s=likes', key: 'my_likes', match: (s) => s === 'likes' },
@@ -72,6 +87,8 @@ export function MePage() {
   const gn = useGroupName();
   const [search] = useSearchParams();
   const s = search.get('s');
+  const [favGroup, setFavGroup] = useState(0);
+  const [favMoveMode, setFavMoveMode] = useState(false);
   const section: Section =
     s === 'threads'
       ? 'threads'
@@ -99,7 +116,9 @@ export function MePage() {
                         ? 'record'
                         : s === 'vapply'
                           ? 'vapply'
-                          : 'profile';
+                          : s === 'tasks'
+                            ? 'tasks'
+                            : 'profile';
   const [tab, setTab] = useState<Tab>('info');
 
   const me = useAuth((s) => s.me);
@@ -120,6 +139,10 @@ export function MePage() {
   const [bgBusy, setBgBusy] = useState(false);
   const [bgErr, setBgErr] = useState('');
   const [bgOk, setBgOk] = useState('');
+  /* D1 会话设备管理 */
+  const [sessions, setSessions] = useState<{ short: string; current: boolean; url: string; useragent: string; last_date: number }[]>([]);
+  const [sessErr, setSessErr] = useState('');
+  const [sessBusy, setSessBusy] = useState('');
   useEffect(() => {
     setSelBg(Number(me?.bgimg ?? 0) || 0);
   }, [me?.bgimg]);
@@ -134,8 +157,8 @@ export function MePage() {
   const priv = useQuery({ queryKey: ['me'], queryFn: () => apiGet<{ email?: string }>('/api/me'), enabled: Boolean(me) });
   /* A5 我的收藏：游标翻页（bbs_favorite.rowid 倒序） */
   const favorites = useInfiniteQuery({
-    queryKey: ['my-favorites'],
-    queryFn: ({ pageParam }) => fetchMyFavorites(pageParam),
+    queryKey: ['my-favorites', favGroup],
+    queryFn: ({ pageParam }) => fetchMyFavorites(pageParam, favGroup),
     initialPageParam: undefined as number | undefined,
     // 后端「本页有行」就回 nextCursor，末页也非空；须用满页判定终止，否则加载更多按钮常驻
     getNextPageParam: (last) => (last.list.length >= last.size ? last.nextCursor : undefined),
@@ -158,6 +181,37 @@ export function MePage() {
   const [pwErr, setPwErr] = useState('');
   const [pwOk, setPwOk] = useState('');
 
+  /* 昵称自助修改（0037）：用户名由注册时确定，普通用户只有本入口可改显示名 */
+  const [nickInput, setNickInput] = useState('');
+  const [nickBusy, setNickBusy] = useState(false);
+  const [nickErr, setNickErr] = useState('');
+  const [nickOk, setNickOk] = useState('');
+  useEffect(() => {
+    setNickInput(me?.nickname || me?.username || '');
+  }, [me?.nickname, me?.username]);
+
+  const submitNickname = async () => {
+    setNickErr('');
+    setNickOk('');
+    const val = nickInput.trim();
+    if (!val) {
+      setNickErr(t('fill_complete'));
+      return;
+    }
+    setNickBusy(true);
+    try {
+      await saveNickname(val);
+      setNickOk(t('nickname_saved'));
+      // bootstrap me 与资料页都带昵称，两处一起刷新；不重登、不吊销会话（与改密不同）
+      await refresh();
+      await profile.refetch();
+    } catch (e) {
+      setNickErr(apiErrorMessage(e, t('modify_failed')));
+    } finally {
+      setNickBusy(false);
+    }
+  };
+
   const submitPassword = async () => {
     setPwErr('');
     setPwOk('');
@@ -169,9 +223,14 @@ export function MePage() {
       setPwErr(t('new_password_mismatch'));
       return;
     }
+    const score = checkPasswordStrength(newPw).score;
+    if (score === 0) {
+      setPwErr(t('pwd_weak_hint'));
+      return;
+    }
     setPwBusy(true);
     try {
-      await changePassword({ oldPassword: md5Hex(oldPw), newPassword: md5Hex(newPw) });
+      await changePassword({ oldPassword: md5Hex(oldPw), newPassword: md5Hex(newPw), passwordScore: score });
       setPwOk(t('password_changed'));
       setOldPw('');
       setNewPw('');
@@ -269,8 +328,8 @@ export function MePage() {
     <div className="my-[10px]">
       {/* 移动端：渐变资料头卡 + 横向滚动菜单（<lg） */}
       <div
-        className="mb-4 overflow-hidden rounded-[5px] bg-[url(/theme-light/bg-0.webp)] bg-cover bg-center lg:hidden"
-        style={bgImage ? { backgroundImage: bgImage } : undefined}
+        className="mb-4 overflow-hidden rounded-[5px] bg-cover bg-center lg:hidden"
+        style={{ backgroundImage: bgImage ?? themedBg('/theme-light/bg-0.webp') }}
       >
         <div className="flex items-center justify-between gap-3 px-4 pt-4">
           <div className="min-w-0">
@@ -301,6 +360,12 @@ export function MePage() {
               {t(it.key)}
             </Link>
           ))}
+          <Link
+            to="/vip#redeem"
+            className="shrink-0 whitespace-nowrap rounded-[20px] border border-brand bg-brand/10 px-3 py-1 text-sm text-brand"
+          >
+            {t('card_redeem_title')}
+          </Link>
         </div>
       </div>
 
@@ -343,7 +408,9 @@ export function MePage() {
                 icon="wallet"
               />
               {/* 排行榜单（插在“我的帖子”之后） */}
+              <UserSideItem to="/me?s=tasks" label={t('task_title')} active={section === 'tasks'} icon="trophy" />
               <UserSideItem to="/me?s=ranklist" label={t('ranking_list')} active={section === 'ranklist'} icon="trending_up" />
+              <UserSideItem to="/vip#redeem" label={t('card_redeem_title')} active={false} icon="ticket" />
               <UserSideItem to="/me?s=favorites" label={t('my_favorites')} active={section === 'favorites'} icon="star" />
               {/* 我赞过的 + 我的关注 */}
               <UserSideItem to="/me?s=likes" label={t('my_likes')} active={section === 'likes'} icon="thumbs_up" />
@@ -369,6 +436,10 @@ export function MePage() {
                   ...(light.userBgSwitch
                     ? [{ k: 'background', text: t('bg_setting'), active: tab === 'background', onClick: () => setTab('background') }]
                     : []),
+                  { k: 'sessions', text: t('my_sessions'), active: tab === 'sessions', onClick: () => setTab('sessions') },
+                  { k: 'mfa', text: t('mfa_title'), active: tab === 'mfa', onClick: () => setTab('mfa') },
+                  { k: 'digest', text: t('my_digest'), active: tab === 'digest', onClick: () => setTab('digest') },
+                  { k: 'export', text: t('my_export'), active: tab === 'export', onClick: () => setTab('export') },
                 ]}
               />
             </div>
@@ -382,7 +453,11 @@ export function MePage() {
                   <UserCountTile label={t('followers_count')} value={profile.data?.followers ?? 0} desc={t('followers_desc')} icon="user" />
                 </ul>
                 <div className="mt-4 divide-y divide-zh-line border-t border-zh-line">
-                  <UserInfoRow title={t('nickname_colon')}>{me.username}</UserInfoRow>
+                  <UserInfoRow title={t('username_colon')}>
+                    {me.username}
+                    <span className="ml-2 text-xs text-muted-foreground">{t('username_readonly_hint')}</span>
+                  </UserInfoRow>
+                  <UserInfoRow title={t('nickname_colon')}>{me.nickname || me.username}</UserInfoRow>
                   <UserInfoRow title={t('user_group_colon')}>{groupName}</UserInfoRow>
                   <UserInfoRow title={t('description_colon')}>
                     {t('member_uid_prefix')}<b className="tabular-nums">{me.uid}</b>{t('member_uid_suffix')}<b>{fmtDate(profile.data?.createDate ?? 0)}</b>
@@ -391,6 +466,24 @@ export function MePage() {
                     {/* 展示本人邮箱：GET /api/me 对本人下发 email（公开 /api/users/:uid 仍零敏感字段） */}
                     {priv.data?.email ?? t('not_filled')}
                   </UserInfoRow>
+                </div>
+                {/* 昵称自助修改（0037）：与改密分区，改昵称不吊销会话、不需要重登 */}
+                <div className="mt-4 max-w-sm space-y-2">
+                  <label htmlFor="me-nickname" className="block text-sm font-medium">{t('nickname_edit_label')}</label>
+                  <div className="flex gap-2">
+                    <input
+                      id="me-nickname"
+                      className={inputCls}
+                      maxLength={20}
+                      value={nickInput}
+                      onChange={(e) => setNickInput(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && void submitNickname()}
+                    />
+                    <Button size="sm" loading={nickBusy} onClick={() => void submitNickname()}>{t('save')}</Button>
+                  </div>
+                  <p className="m-0 text-xs text-muted-foreground">{t('nickname_edit_hint')}</p>
+                  {nickErr && <p className="m-0 text-xs text-destructive">{nickErr}</p>}
+                  {nickOk && <p className="m-0 text-xs text-success">{nickOk}</p>}
                 </div>
               </>
             )}
@@ -405,6 +498,17 @@ export function MePage() {
                 <IconInput icon="lock" type="password" placeholder={t('password_old')} value={oldPw} onChange={(e) => setOldPw(e.target.value)} autoComplete="current-password" />
                 <IconInput icon="lock" type="password" placeholder={t('password_new')} value={newPw} onChange={(e) => setNewPw(e.target.value)} autoComplete="new-password" />
                 <IconInput icon="lock" type="password" placeholder={t('password_new_repeat')} value={newPw2} onChange={(e) => setNewPw2(e.target.value)} autoComplete="new-password" />
+                {newPw && (
+                  <div className="flex items-center gap-2" aria-label={t('pwd_strength')}>
+                    <div className="flex flex-1 gap-1">
+                      {[1, 2, 3].map((n) => {
+                        const s = checkPasswordStrength(newPw).score;
+                        return <span key={n} className={`h-1 flex-1 rounded-full ${s >= n ? (s <= 1 ? 'bg-destructive' : s === 2 ? 'bg-warning' : 'bg-success') : 'bg-muted'}`} />;
+                      })}
+                    </div>
+                    <span className="text-xs text-lt-grey">{t(`pwd_strength_${checkPasswordStrength(newPw).score}` as 'pwd_strength_0')}</span>
+                  </div>
+                )}
                 <Button type="submit" disabled={pwBusy}>
                   {pwBusy ? t('submitting_dots') : t('update_password')}
                 </Button>
@@ -474,10 +578,35 @@ export function MePage() {
                 {err && <p className="mt-2 text-xs text-destructive">{err}</p>}
               </div>
             )}
+            {tab === 'sessions' && (
+              <div className="py-3">
+                <SessionsPanel
+                  sessions={sessions}
+                  setSessions={setSessions}
+                  err={sessErr}
+                  setErr={setSessErr}
+                  busy={sessBusy}
+                  setBusy={setSessBusy}
+                  t={t}
+                />
+              </div>
+            )}
+            {tab === 'mfa' && (
+              <div className="py-3"><MfaPanel /></div>
+            )}
+            {tab === 'digest' && <DigestPanel />}
+            {tab === 'export' && <ExportPanel />}
             {tab === 'background' && (
               <div className="py-3">
-                {/* 预设背景九宫格（bg-0 默认 + bg-1..user_bg_num；点击选中 → 底部保存） */}
-                <div className="grid grid-cols-3 gap-2">
+                {/* 预设背景（bg-0 默认 + bg-1..user_bg_num，主题已内置 20 张差异化图片） */}
+                <div
+                  className="mb-3 h-[80px] w-full rounded-[5px] border border-border/60 bg-cover bg-center"
+                  style={{
+                    backgroundImage: `url(${themedAsset(selBg === 0 ? '/theme-light/bg-0.webp' : `/theme-light/bgimg/bg-${selBg}.png`)})`,
+                  }}
+                  title={selBg === 0 ? t('bg_default') : t('bg_preset_index', { n: selBg })}
+                />
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
                   {Array.from({ length: light.userBgNum + 1 }, (_v, n) => (
                     <button
                       key={n}
@@ -485,18 +614,26 @@ export function MePage() {
                       disabled={bgBusy}
                       aria-pressed={selBg === n}
                       title={n === 0 ? t('bg_default') : t('bg_preset_index', { n })}
-                      className={`overflow-hidden rounded-[5px] border-2 bg-muted transition-transform hover:scale-[1.03] disabled:opacity-60 ${selBg === n ? 'border-brand' : 'border-transparent'}`}
+                      className={`relative overflow-hidden rounded-[5px] border-2 bg-muted transition-transform hover:scale-[1.03] disabled:opacity-60 ${selBg === n ? 'border-brand' : 'border-transparent'}`}
                       onClick={() => setSelBg(n)}
                     >
                       <img
-                        src={n === 0 ? '/theme-light/bg-0.webp' : `/theme-light/bgimg/bg-${n}.png`}
+                        src={themedAsset(n === 0 ? '/theme-light/bg-0.webp' : `/theme-light/bgimg/bg-${n}.png`)}
                         alt={n === 0 ? t('bg_default') : t('bg_preset_index', { n })}
                         loading="lazy"
                         onError={(e) => {
-                          e.currentTarget.src = '/theme-light/bg-0.webp';
+                          e.currentTarget.src = themedAsset('/theme-light/bg-0.webp');
                         }}
                         className="h-[60px] w-full object-cover"
                       />
+                      <span className="absolute bottom-1 right-1 rounded bg-black/45 px-1.5 py-px text-[10px] font-medium leading-4 text-white">
+                        {n === 0 ? t('bg_default') : String(n).padStart(2, '0')}
+                      </span>
+                      {selBg === n && (
+                        <span className="absolute right-1 top-1 flex size-4 items-center justify-center rounded-full bg-brand text-[10px] font-bold leading-none text-white">
+                          ✓
+                        </span>
+                      )}
                     </button>
                   ))}
                 </div>
@@ -536,6 +673,15 @@ export function MePage() {
         ) : section === 'favorites' ? (
           <section className="zh-card mb-4 overflow-hidden">
             <div className="zh-card-header px-5 py-3 text-[16px] font-bold">{t('my_favorites')}</div>
+            <FavoriteGroupsBar active={favGroup} onChange={setFavGroup} t={t} moving={favMoveMode} onToggleMove={() => setFavMoveMode((v) => !v)} />
+            {favMoveMode && (
+              <FavoriteMovePanel
+                items={favorites.data?.pages.flatMap((pg) => pg.list) ?? []}
+                groups={[]}
+                onDone={() => { setFavMoveMode(false); void favorites.refetch(); }}
+                t={t}
+              />
+            )}
             <div>
               {favorites.isError && <p className="px-5 py-3 text-sm text-destructive">{(favorites.error as Error).message}</p>}
               <ThreadList
@@ -600,6 +746,8 @@ export function MePage() {
           <TradeSection />
         ) : section === 'vapply' ? (
           <VapplySection />
+        ) : section === 'tasks' ? (
+          <TaskPanel />
         ) : (
           <RecordSection />
         )}
@@ -737,6 +885,7 @@ function NoticesSection({ active }: { active: boolean }) {
   const refreshAuth = useAuth((s) => s.refresh);
   const qc = useQueryClient();
   const [type, setType] = useState(0);
+  const [pmView, setPmView] = useState(false);
   const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
@@ -785,6 +934,10 @@ function NoticesSection({ active }: { active: boolean }) {
       <div className="zh-card-header flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
         <CardTabs items={NOTICE_TABS.map((tab) => ({ k: String(tab.k), text: t(tab.key), active: type === tab.k, onClick: () => setType(tab.k) }))} />
         <div className="flex shrink-0 items-center gap-1.5">
+          <button type="button" onClick={() => setPmView((v) => !v)} className="rounded-[4px] border border-brand px-2.5 py-1 text-xs text-brand transition-colors hover:bg-brand/10">
+            {pmView ? t('all') : t('pm_conversations')}
+          </button>
+          {!pmView && <>
           <button
             type="button"
             disabled={busy || !items.length}
@@ -801,6 +954,7 @@ function NoticesSection({ active }: { active: boolean }) {
           >
             {unread > 0 ? t('mark_all_read') : t('all_read')}
           </button>
+          </>}
         </div>
       </div>
 
@@ -809,7 +963,7 @@ function NoticesSection({ active }: { active: boolean }) {
       )}
       {q.isError && <p className="px-5 py-3 text-sm text-destructive">{apiErrorMessage(q.error, t('notice_load_failed'))}</p>}
 
-      <div className="px-5">
+      {pmView ? <div className="p-5"><PmConversations /></div> : <div className="px-5">
         {q.isLoading ? (
           <p className="py-6 text-center text-sm text-lt-grey">{t('loading')}</p>
         ) : items.length === 0 ? (
@@ -868,7 +1022,7 @@ function NoticesSection({ active }: { active: boolean }) {
             ))}
           </ul>
         )}
-      </div>
+      </div>}
 
       {q.hasNextPage && (
         <div className="px-5 py-3 text-center">
@@ -1009,9 +1163,23 @@ function CreditsSection() {
                   </div>
                 </div>
               </div>
-              <div className="mt-3 h-4 w-full overflow-hidden rounded-full bg-lt-line" role="progressbar" aria-valuenow={d.progress} aria-valuemin={0} aria-valuemax={100}>
-                <div className="zh-progress-bar h-full bg-brand" style={{ width: `${Math.max(0, Math.min(100, d.progress))}%` }} />
-              </div>
+              {/* C1：用户等级（由经验派生，无新增字段），组徽章旁展示 LV 徽章 */}
+              {(() => {
+                const lv = levelOf(d.credits);
+                return (
+                  <>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-ink-soft">
+                      <span className="inline-flex rounded-full bg-gradient-to-r from-brand to-info px-2 py-0.5 text-[11px] font-semibold leading-none text-white">
+                        {t('user_level_lv', { n: lv.level })}
+                      </span>
+                      {!lv.maxed && <span>{t('user_level_progress', { n: Math.max(0, lv.next - d.credits) })}</span>}
+                    </div>
+                    <div className="mt-3 h-4 w-full overflow-hidden rounded-full bg-lt-line" role="progressbar" aria-valuenow={lv.progress} aria-valuemin={0} aria-valuemax={100}>
+                      <div className="zh-progress-bar h-full bg-brand" style={{ width: `${lv.progress}%` }} />
+                    </div>
+                  </>
+                );
+              })()}
             </div>
             {/* 三币种卡片（经验灰蓝/金币棕金/人民币粉红，人民币显示 rmbs/100 元） */}
             <div className="mt-4 grid gap-3 lg:grid-cols-3">
@@ -1033,6 +1201,39 @@ function CreditsSection() {
                 </div>
               ))}
             </div>
+            {/* 用户徽章（A4）：解锁高亮，未解锁灰显 + 进度 */}
+            {d.badges && d.badges.length > 0 && (
+              <div className="mt-4">
+                <h3 className="mb-2 text-sm font-medium">{t('badges_title')}</h3>
+                <div className="flex flex-wrap gap-2">
+                  {d.badges.map((b) => {
+                    const BADGE_KEYS: Record<string, Parameters<typeof t>[0]> = {
+                      first_thread: 'badge_first_thread', thread_10: 'badge_thread_10',
+                      post_100: 'badge_post_100', checkin_7: 'badge_checkin_7',
+                      checkin_30: 'badge_checkin_30', login_100: 'badge_login_100',
+                      credit_1000: 'badge_credit_1000',
+                    };
+                    const badgeKey = BADGE_KEYS[b.id] ?? 'badge_first_thread';
+                    const label = t(badgeKey);
+                    return (
+                      <span
+                        key={b.id}
+                        title={`${label} ${b.value}/${b.goal}`}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs ${
+                          b.unlocked
+                            ? 'border-brand bg-brand/10 text-brand'
+                            : 'border-border bg-muted text-muted-foreground opacity-70'
+                        }`}
+                      >
+                        <Icon name={b.unlocked ? 'star' : 'lock'} className="size-3.5" />
+                        {label}
+                        {!b.unlocked && <span className="tabular-nums">{b.percent}%</span>}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </>
         )}
       </div>
@@ -1476,5 +1677,208 @@ function VapplySection() {
         )}
       </div>
     </section>
+  );
+}
+
+
+/** A3 收藏分组条：全部 + 各分组 chip，支持新建/删除分组 */
+function FavoriteGroupsBar({ active, onChange, t, moving, onToggleMove }: { active: number; onChange: (id: number) => void; t: ReturnType<typeof useT>; moving: boolean; onToggleMove: () => void }) {
+  const qc = useQueryClient();
+  const q = useQuery({ queryKey: ['my-fav-groups'], queryFn: fetchFavoriteGroups });
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const add = async () => {
+    const n = name.trim(); if (!n) return;
+    setBusy(true);
+    try { await createFavoriteGroup(n); setName(''); await q.refetch(); }
+    finally { setBusy(false); }
+  };
+  const del = async (id: number) => {
+    setBusy(true);
+    try { await deleteFavoriteGroup(id); if (active === id) onChange(0); await q.refetch(); void qc.invalidateQueries({ queryKey: ['my-favorites'] }); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 border-b border-border/40 px-5 py-2 text-xs">
+      <button type="button" onClick={() => onChange(0)} className={`rounded-full border px-2 py-0.5 ${active === 0 ? 'border-brand bg-brand text-white' : 'border-border text-muted-foreground hover:text-brand'}`}>
+        {t('fav_group_all')}
+      </button>
+      {(q.data?.list ?? []).map((g) => (
+        <span key={g.id} className={`inline-flex items-center rounded-full border ${active === g.id ? 'border-brand bg-brand text-white' : 'border-border text-muted-foreground'}`}>
+          <button type="button" onClick={() => onChange(g.id)} className="px-2 py-0.5">{g.name} ({g.count})</button>
+          <button type="button" disabled={busy} onClick={() => void del(g.id)} aria-label={t('fav_group_delete')} className="px-1 py-0.5 opacity-60 hover:opacity-100">×</button>
+        </span>
+      ))}
+      <button type="button" onClick={onToggleMove} className={`rounded-full border px-2 py-0.5 ${moving ? 'border-brand text-brand' : 'border-border text-muted-foreground'}`}>{t('fav_group_move')}</button>
+      <input value={name} onChange={(e) => setName(e.target.value)} placeholder={t('fav_group_new')} className="ml-1 h-6 w-24 rounded border border-border bg-background px-2 text-xs" />
+      <Button size="sm" variant="secondary" loading={busy} onClick={() => void add()}>{t('fav_group_add')}</Button>
+    </div>
+  );
+}
+
+/** A3 收藏归类面板：列出当前收藏，逐条选分组（含“未分组”） */
+function FavoriteMovePanel({ items, onDone, t }: { items: { tid: number; subject: string }[]; groups?: unknown[]; onDone: () => void; t: ReturnType<typeof useT> }) {
+  const q = useQuery({ queryKey: ['my-fav-groups'], queryFn: fetchFavoriteGroups });
+  const [sel, setSel] = useState<Record<number, number>>({});
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    setBusy(true);
+    try {
+      for (const [tid, gid] of Object.entries(sel)) if (gid > 0) await setFavoriteGroup(Number(tid), gid);
+      onDone();
+    } finally { setBusy(false); }
+  };
+  return (
+    <div className="border-b border-border/40 bg-muted/20 px-5 py-3 text-xs">
+      <p className="mb-2 text-muted-foreground">{t('fav_group_move_hint')}</p>
+      <div className="flex max-h-48 flex-col gap-1 overflow-y-auto">
+        {items.map((it) => (
+          <div key={it.tid} className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate">{it.subject}</span>
+            <select value={sel[it.tid] ?? 0} onChange={(e) => setSel((m) => ({ ...m, [it.tid]: Number(e.target.value) }))} className="h-6 rounded border border-border bg-background px-1">
+              <option value={0}>{t('fav_group_none')}</option>
+              {(q.data?.list ?? []).map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+            </select>
+          </div>
+        ))}
+      </div>
+      <Button size="sm" variant="primary" className="mt-2" loading={busy} onClick={() => void save()}>{t('save')}</Button>
+    </div>
+  );
+}
+
+/** C3 邮件周报订阅面板：自助开关，存 bbs_kv，服务端每周一发送。 */
+function DigestPanel() {
+  const t = useT();
+  const q = useQuery({ queryKey: ['my-digest-sub'], queryFn: fetchDigestSub });
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const toggle = async () => {
+    const next = !q.data?.subscribed;
+    setBusy(true); setMsg('');
+    try { await setDigestSub(next); await q.refetch(); setMsg(t('my_digest_on')); }
+    catch (e) { setMsg(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="py-3">
+      <p className="mb-2 text-xs text-muted-foreground">{t('my_digest_hint')}</p>
+      <Button size="sm" variant={q.data?.subscribed ? 'secondary' : 'primary'} loading={busy} onClick={() => void toggle()}>
+        {q.data?.subscribed ? t('my_digest_on') : t('my_digest_subscribe')}
+      </Button>
+      {msg && <p className="mt-2 text-xs text-brand">{msg}</p>}
+    </div>
+  );
+}
+
+/** C1 即时邮件通知订阅开关 */
+function MailNotifyToggle() {
+  const t = useT();
+  const q = useQuery({ queryKey: ['my-mail-notify'], queryFn: fetchMailNotify });
+  const [busy, setBusy] = useState(false);
+  const toggle = async () => {
+    setBusy(true);
+    try {
+      await setMailNotify(!q.data?.subscribed);
+      await q.refetch();
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Button size="sm" variant={q.data?.subscribed ? 'secondary' : 'primary'} loading={busy} onClick={() => void toggle()}>
+      {q.data?.subscribed ? t('my_digest_on') : t('my_digest_subscribe')}
+    </Button>
+  );
+}
+
+/** B1 个人数据导出面板：四类数据 × CSV/JSON，点击触发浏览器下载。 */
+function ExportPanel() {
+  const t = useT();
+  const [busy, setBusy] = useState('');
+  const types = ['threads', 'posts', 'messages', 'drafts'] as const;
+  const doExport = async (type: (typeof types)[number], format: 'csv' | 'json') => {
+    setBusy(`${type}-${format}`);
+    try {
+      await downloadMyData(type, format);
+    } finally {
+      setBusy('');
+    }
+  };
+  return (
+    <div className="py-3">
+      <p className="mb-3 text-xs text-muted-foreground">{t('my_export_hint')}</p>
+      <div className="mb-4 rounded-md border border-line p-3">
+        <p className="mb-2 text-sm font-medium">{t('my_mail_notify')}</p>
+        <p className="mb-2 text-xs text-muted-foreground">{t('my_mail_notify_hint')}</p>
+        <MailNotifyToggle />
+      </div>
+      <div className="flex flex-col gap-2">
+        {types.map((type) => (
+          <div key={type} className="flex items-center justify-between gap-3 rounded-md border border-line px-3 py-2">
+            <span className="text-sm">{t(`my_export_${type}` as 'my_export_threads')}</span>
+            <span className="flex gap-2">
+              {(['csv', 'json'] as const).map((format) => (
+                <Button key={format} size="sm" variant="secondary" loading={busy === `${type}-${format}`} onClick={() => void doExport(type, format)}>
+                  {format.toUpperCase()}
+                </Button>
+              ))}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** D1 会话设备管理面板：列出本人会话，支持踢出单台设备（当前会话不提供踢出以免误操作）。 */
+function SessionsPanel({
+  sessions, setSessions, err, setErr, busy, setBusy, t,
+}: {
+  sessions: { short: string; current: boolean; url: string; useragent: string; last_date: number }[];
+  setSessions: (v: { short: string; current: boolean; url: string; useragent: string; last_date: number }[]) => void;
+  err: string; setErr: (v: string) => void; busy: string; setBusy: (v: string) => void;
+  t: ReturnType<typeof useT>;
+}) {
+  const loaded = useRef(false);
+  useEffect(() => {
+    if (loaded.current) return;
+    loaded.current = true;
+    void fetchMySessions().then((r) => setSessions(r.list)).catch((e) => setErr(apiErrorMessage(e, t('operation_failed'))));
+  }, [setSessions, setErr, t]);
+  const revoke = async (short: string) => {
+    setBusy(short);
+    setErr('');
+    try {
+      await revokeMySession(short);
+      setSessions(sessions.filter((s) => s.short !== short));
+    } catch (e) {
+      setErr(apiErrorMessage(e, t('operation_failed')));
+    } finally {
+      setBusy('');
+    }
+  };
+  return (
+    <div>
+      {err && <p className="mb-2 text-xs text-destructive">{err}</p>}
+      {sessions.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{t('no_data')}</p>
+      ) : (
+        <ul className="m-0 flex list-none flex-col gap-2 p-0">
+          {sessions.map((s) => (
+            <li key={s.short} className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/60 px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-sm font-medium tabular-nums">{s.short}{s.current && <span className="ml-2 rounded bg-brand px-1.5 py-0.5 text-[10px] text-white">{t('current')}</span>}</p>
+                <p className="truncate text-xs text-muted-foreground" title={s.useragent}>{s.useragent || s.url || '-'}</p>
+                <p className="text-xs text-muted-foreground tabular-nums">{fmtDate(s.last_date)}</p>
+              </div>
+              {!s.current && (
+                <Button size="sm" variant="outline" loading={busy === s.short} onClick={() => void revoke(s.short)}>{t('session_revoke')}</Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }

@@ -21,6 +21,7 @@ import { CheckStatus, checkOrNot, hasSeeCheck } from '../../core/check';
 import { attachKeysByPid, attachKeysByTid, postPurgeStmts, purgeR2Objects, threadPurgeStmts } from '../../core/purge';
 import { ipToLong } from '../../core/auth/session';
 import { verifyTurnstile } from '../../core/turnstile';
+import { writeRateAllow } from '../../core/rate-limit';
 import { revokeAffectedUids, revokeForPostDelete, threadRevokeEntries, upgradeGroupsByCredits } from '../../core/points';
 import { associateAttachments } from '../attach/routes';
 import { localizeRemoteImages } from '../attach/remote';
@@ -87,6 +88,8 @@ async function createThread(c: Ctx): Promise<Response> {
   const b = await readJson<CreateThreadReq>(c);
   // 人机验证只存在于浏览器入口；MCP 入口用令牌档位 + 每分钟限流替代（extensions/mcp/auth.ts）
   if (!(await verifyTurnstile(c.env, b.turnstileToken, reqIp(c)))) throw new AppError(Code.CAPTCHA_FAILED, t('auth.captchaFailed'));
+  // A2 频控：Turnstile 之外的第二道闸（未配密钥时 Turnstile 直通，仍受此限额保护）
+  if (!(await writeRateAllow(core.db, 'thread', actor.viewer.uid, ipLongOf(c)))) throw new AppError(Code.RATE_LIMITED, t('write.tooFast'));
   const r = await createThreadCore(
     await writeDeps(c),
     actor,
@@ -117,6 +120,7 @@ async function createReply(c: Ctx): Promise<Response> {
   const tid = intParam(c.req.param('tid'));
   const b = await readJson<CreatePostReq>(c);
   if (!(await verifyTurnstile(c.env, b.turnstileToken, reqIp(c)))) throw new AppError(Code.CAPTCHA_FAILED, t('auth.captchaFailed'));
+  if (!(await writeRateAllow(core.db, 'reply', actor.viewer.uid, ipLongOf(c)))) throw new AppError(Code.RATE_LIMITED, t('write.tooFast'));
   const r = await createReplyCore(
     await writeDeps(c),
     actor,
@@ -145,10 +149,15 @@ async function updatePost(c: Ctx): Promise<Response> {
   const b = await readJson<{ subject?: string; fid?: number; message: string; doctype?: number; attachAids?: number[]; contentBuy?: number; contentBuyType?: number }>(c);
 
   const post = await core.db
-    .prepare<{ pid: number; tid: number; uid: number; isfirst: number }>('SELECT pid,tid,uid,isfirst FROM bbs_post WHERE pid = ?')
+    .prepare<{ pid: number; tid: number; uid: number; isfirst: number; message_fmt: string }>(
+      'SELECT pid,tid,uid,isfirst,message_fmt FROM bbs_post WHERE pid = ?',
+    )
     .bind(pid)
-    .first<{ pid: number; tid: number; uid: number; isfirst: number }>();
+    .first<{ pid: number; tid: number; uid: number; isfirst: number; message_fmt: string }>();
   if (!post) throw new AppError(Code.NOT_FOUND, t('common.postNotFound'));
+  // G1：编辑 CAS 基线 = 读取时的 message_fmt。作者与版主并发编辑同一帖时，
+  // 只有第一笔 UPDATE 能匹配旧正文；第二笔 changes=0 直接判冲突，不静默覆盖他人内容。
+  const editBaseline = String(post.message_fmt ?? '');
   const tid = Number(post.tid);
   const isfirst = Number(post.isfirst) === 1;
   const thread = await core.db
@@ -180,7 +189,9 @@ async function updatePost(c: Ctx): Promise<Response> {
   const fmt = postMessageFmt({ message, doctype, quotepid: 0 }, viewer.gid);
 
   const batchStmts: Stmt[] = [
-    core.db.prepare('UPDATE bbs_post SET doctype = ?, message = ?, message_fmt = ? WHERE pid = ?').bind(doctype, fmt.message, fmt.message_fmt, pid) as unknown as Stmt,
+    // G1：首条即 CAS 守卫，changes=0 表示正文已被他人改动，整批作废（其余语句不得生效）。
+    core.db.prepare('UPDATE bbs_post SET doctype = ?, message = ?, message_fmt = ? WHERE pid = ? AND message_fmt = ?')
+      .bind(doctype, fmt.message, fmt.message_fmt, pid, editBaseline) as unknown as Stmt,
   ];
 
   let movedForum = false;
@@ -267,7 +278,11 @@ async function updatePost(c: Ctx): Promise<Response> {
     }
   }
 
-  await core.db.batch(batchStmts);
+  const editResults = await core.db.batch(batchStmts);
+  // G1：CAS 败者立即返回，不写附件关联、不发通知、不排 SEO。
+  if (Number((editResults[0] as { meta?: { changes?: number } } | undefined)?.meta?.changes ?? 1) === 0) {
+    throw new AppError(Code.VALIDATION_ERROR, t('write.editConflict'));
+  }
   if (movedForum) await core.cache.del('forumlist');
   await associateAttachments({ db: core.db, env: c.env, uid: viewer.uid, tid, pid, isfirst, aids: attachAids });
   await emit(core, 'post:updated', { pid, tid, uid: Number(post.uid) });

@@ -56,7 +56,8 @@ function baseRules(threads: Record<string, unknown>[] = [th()]): SqlRule[] {
     { test: /INSERT INTO bbs_modlog/, rows: [] },
     { test: /INSERT INTO bbs_notice/, first: { nid: 1 } },
     { test: /INSERT OR REPLACE INTO bbs_thread_top/, rows: [] },
-    { test: /UPDATE bbs_thread|UPDATE bbs_forum|UPDATE bbs_user|UPDATE bbs_thread_top/, rows: [] },
+    // A5：精华 CAS 的 meta.changes 决定差额是否发放，测试替身需显式给出 1
+    { test: /UPDATE bbs_thread|UPDATE bbs_forum|UPDATE bbs_user|UPDATE bbs_thread_top/, rows: [], changes: 1 },
     { test: /DELETE FROM bbs_post|DELETE FROM bbs_thread|DELETE FROM bbs_mythread|DELETE FROM bbs_mypost|DELETE FROM bbs_thread_top|DELETE FROM bbs_attach|DELETE FROM bbs_like|DELETE FROM bbs_favorite|DELETE FROM bbs_post_like|DELETE FROM bbs_paylist/, rows: [] },
   ];
 }
@@ -219,6 +220,26 @@ describe('版务批量接口（T3-1 DoD）', () => {
   it('move：同版块（fid==newfid）跳过 → NO_PERMISSION', async () => {
     const r = makeEnv(baseRules([th({ fid: 2 })]));
     expect((await jsonOf(await post(r, { tids: [9], action: 'move', value: 2 }))).code).toBe(Code.NO_PERMISSION);
+  });
+
+  it('move：源版块有 allowmove 但目标版块无 allowmove → NO_PERMISSION，不改 fid', async () => {
+    const rules = baseRules();
+    rules.find((x) => /bbs_user WHERE uid/.test(x.test.source))!.first = () => ({ ...AUTHOR, gid: 4 });
+    const forums = rules.find((x) => /FROM bbs_forum ORDER BY/.test(x.test.source))!;
+    forums.rows = [{ ...FORUM1, moduids: '1' }, { ...FORUM2, moduids: '' }];
+    const r = makeEnv(rules);
+    const body = await jsonOf(await post(r, { tids: [9], action: 'move', value: 2 }));
+    expect(body.code).toBe(Code.NO_PERMISSION);
+    expect(sqls(r)).not.toMatch(/UPDATE bbs_thread SET fid = \?/);
+  });
+
+  it('move：源与目标版块均有 allowmove → 正常移动', async () => {
+    const rules = baseRules();
+    rules.find((x) => /bbs_user WHERE uid/.test(x.test.source))!.first = () => ({ ...AUTHOR, gid: 4 });
+    const forums = rules.find((x) => /FROM bbs_forum ORDER BY/.test(x.test.source))!;
+    forums.rows = [{ ...FORUM1, moduids: '1' }, { ...FORUM2, moduids: '1' }];
+    const r = makeEnv(rules);
+    expect((await jsonOf(await post(r, { tids: [9], action: 'move', value: 2 }))).code).toBe(Code.OK);
   });
 
   it('权限位：版主 gid=4 不在名册 → forumAccessMod 拒绝 delete', async () => {

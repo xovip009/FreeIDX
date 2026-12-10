@@ -14,6 +14,7 @@ import { Code } from '@freeidx/shared';
 import { Icon } from '../components/icons';
 import { useAdminT } from './t';
 import { useAdminLoginModal } from './loginModal';
+import { useOverlay } from '../hooks/useOverlay';
 
 /* className 合并的唯一实现在 lib/cx.ts；本模块内部使用 + 对外 re-export（既有 import 站点不变） */
 import { cx } from '../lib/cx';
@@ -30,10 +31,13 @@ export const inputCls =
  */
 export const cardCls = 'mb-4 rounded-[8px] bg-surface shadow-adm-card';
 export const cardBodyCls = 'p-[1.25rem]';
-/** 卡头：白底 + 下边发丝线（现代扁平口径），标题走 15px medium */
+/** 卡头：白底 + 下边发丝线（现代扁平口径），标题走 15px medium。
+ *  吸顶（v2.6.10）：管理页滚动是 window 级，卡头 sticky top-0 相对视口吸顶，
+ *  bg-surface 不透明纯色遮住下方滚动内容；相邻卡各由自身 section 约束自然错开、不重叠。
+ *  headerClass（彩色卡头）走独立分支自带底色，不叠 bg-surface 避免类冲突。 */
 const cardHeaderBaseCls =
-  'flex flex-wrap items-center justify-between gap-2 rounded-t-[8px] border-b border-line-soft px-[1.25rem] py-[.875rem]';
-export const cardHeaderCls = cx(cardHeaderBaseCls, 'text-card-header-ink');
+  'sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2 rounded-t-[8px] border-b border-line-soft px-[1.25rem] py-[.875rem]';
+export const cardHeaderCls = cx(cardHeaderBaseCls, 'bg-surface', 'text-card-header-ink');
 /** 卡脚：白底 + 上边发丝线 */
 export const cardFooterCls = 'rounded-b-[8px] border-t border-line-soft px-[1.25rem] py-[.75rem] text-sm text-ink-soft';
 
@@ -386,8 +390,8 @@ export function Switch({
 export function Alert({ tone, children }: { tone: 'ok' | 'warn'; children: ReactNode }) {
   return (
     <div
-      role="status"
-      aria-live="polite"
+      role={tone === 'warn' ? 'alert' : 'status'}
+      aria-live={tone === 'warn' ? 'assertive' : 'polite'}
       className={cx(
         'mb-3 flex items-start gap-2 rounded-[6px] px-3 py-2 text-sm',
         tone === 'ok' ? 'bg-success/10 text-success' : 'bg-danger/10 text-danger',
@@ -618,17 +622,9 @@ export function ConfirmModal({
   danger?: boolean;
 }) {
   const t = useAdminT();
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCancel();
-    window.addEventListener('keydown', onKey);
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      document.body.style.overflow = prev;
-    };
-  }, [open, onCancel]);
+  const panelRef = useRef<HTMLDivElement>(null);
+  // 统一焦点管理：Esc 关闭、Tab  trapped 在面板内、关闭后焦点归还 trigger、锁滚动恢复原值
+  useOverlay(open, onCancel, panelRef);
 
   if (!open) return null;
   return (
@@ -638,6 +634,7 @@ export function ConfirmModal({
       role="presentation"
     >
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-modal-title"
@@ -686,17 +683,8 @@ export function Modal({
   wide?: boolean;
 }) {
   const t = useAdminT();
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      document.body.style.overflow = prev;
-    };
-  }, [open, onClose]);
+  const panelRef = useRef<HTMLDivElement>(null);
+  useOverlay(open, onClose, panelRef);
 
   if (!open) return null;
   return (
@@ -706,8 +694,10 @@ export function Modal({
       role="presentation"
     >
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
+        aria-label={typeof title === 'string' ? title : undefined}
         onClick={(e) => e.stopPropagation()}
         className={cx(
           'w-full origin-top rounded-[8px] bg-surface shadow-[0_12px_32px_rgba(0,0,0,.18)] duration-150',

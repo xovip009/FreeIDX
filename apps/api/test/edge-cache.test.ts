@@ -12,7 +12,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { app } from '../src/index';
 import { l0Clear } from '../src/core/cache';
-import { API_TTL } from '../src/core/cache/edge';
+import { API_TTL, TIER_TTL } from '../src/core/cache/edge';
+import { resetEdgeMetrics } from '../src/core/cache/edge-metrics';
 import { fakeAssets, fakeCaches, fakeD1Sql, fakeKv, fakeR2, type SqlRule } from './helpers/fake-d1';
 
 const SETTING = JSON.stringify({
@@ -58,6 +59,15 @@ function rules(): SqlRule[] {
     { test: /FROM bbs_thread WHERE digest > 0/, rows: [{ tid: 2, subject: '你好世界' }] },
     /* 右栏用户榜（/api/rank/users）：公共只读，无 viewer 维度 */
     { test: /FROM bbs_user WHERE ok = 1 AND uid > 0 ORDER BY uid DESC/, rows: [{ uid: 1, username: 'admin', avatar: 0 }] },
+    /* C2：/api/rank/list 实时分页查询 */
+    { test: /SELECT COUNT\(\*\) AS c FROM bbs_user WHERE ok = 1 AND uid > 0/, first: { c: 1 } },
+    { test: /SELECT uid, username, threads, posts, credits, golds, rmbs FROM bbs_user/, rows: [{ uid: 1, username: 'admin', threads: 2, posts: 5, credits: 0, golds: 0, rmbs: 0 }] },
+    /* A2：/api/online 列表路径所需数据面（验证管理员副本不写共享缓存） */
+    {
+      test: /FROM bbs_session s INNER JOIN bbs_user/,
+      rows: [{ uid: 1, fid: 0, url: '/thread/9', ip: 16909060, last_date: 1700000000, username: 'admin', gid: 1, avatar: 7 }],
+    },
+    { test: /SELECT COUNT\(\*\) AS c FROM bbs_session/, first: { c: 7 } },
     { test: /bbs_cache/, first: null },
   ];
 }
@@ -116,6 +126,7 @@ function attachEnv(credits = 0) {
 let edge: ReturnType<typeof fakeCaches>;
 beforeEach(() => {
   l0Clear();
+  resetEdgeMetrics(); // B4 命中率聚合是模块级状态，跨用例清零避免累计到阈值触发写库污染断言
   edge = fakeCaches();
   edge.install();
 });
@@ -209,6 +220,34 @@ describe('边缘缓存：游客只读接口', () => {
     expect(freshEntries().length).toBe(1);
   });
 
+  /* A2：/api/online 曾在 PUBLIC_READONLY 白名单里。列表路径对 gid 1/2 会下发他人 ip_fmt
+     与完整 url，一旦登录态副本写进共享键，游客就能命中管理员副本。移出后：
+     登录请求既不读也不写；匿名副本仍由 API_TTL 提供。 */
+  it('/api/online：登录轨（含管理员）完全绕过边缘缓存，游客只命中游客副本', async () => {
+    const guest = await hit('/api/online');
+    expect(guest.res.headers.get('x-edge-cache')).toBe('MISS');
+    expect(freshEntries().length).toBe(1);
+    const guestBody = (await guest.res.json()) as { data: { list: { url: string; ip_fmt?: string }[] } };
+    expect(guestBody.data.list[0]!.url).toBe('');
+    expect(guestBody.data.list[0]!.ip_fmt).toBeUndefined();
+
+    // 管理员带 sid 请求：响应按 viewer 定制且不被标记为可公共缓存，也不写共享键
+    const admin = await hit('/api/online', { cookie: 'csrf=token1; sid=abcdef; at=x' });
+    expect(admin.res.headers.get('x-edge-cache')).toBeNull();
+    expect(freshEntries().length).toBe(1); // 未新增/覆盖游客副本
+    const adminBody = (await admin.res.json()) as { data: { list: { url: string; ip_fmt?: string }[] } };
+    expect(adminBody.data.list[0]!.ip_fmt).toBe('1.2.3.4');
+    expect(adminBody.data.list[0]!.url).toBe('/thread/9');
+
+    // 后续游客仍命中游客副本，拿不到管理员的 IP/URL
+    const guest2 = await hit('/api/online', {}, envFor());
+    expect(guest2.res.headers.get('x-edge-cache')).toBe('HIT');
+    expect(guest2.source.calls.length).toBe(0);
+    const guest2Body = (await guest2.res.json()) as { data: { list: { url: string; ip_fmt?: string }[] } };
+    expect(guest2Body.data.list[0]!.url).toBe('');
+    expect(guest2Body.data.list[0]!.ip_fmt).toBeUndefined();
+  });
+
   it('首访（尚无 csrf Cookie）：MISS 也回填（副本剥掉 csrf 头），第二个人起直接 HIT 并补签', async () => {
     /* 首访请求本身仍会冷穿透（缓存里还没有东西），但这次 MISS 的产物必须落缓存：
        否则「每个新访客的第一屏接口都冷穿透」，低流量时段边缘命中率接近 0。 */
@@ -257,30 +296,49 @@ describe('边缘缓存：游客只读接口', () => {
   it('右栏/聚合类只读接口均已纳入边缘缓存，且正则互不抢占', () => {
     const ttlOf = (path: string) => API_TTL.find(([re]) => re.test(path))?.[1];
     const required: Array<[string, number]> = [
-      // 版块简介多语言：发现页按需拉（bootstrap 不再携带），站点结构低频变更
-      ['/api/forums/briefs', 300],
-      ['/api/online', 30],
-      ['/api/posts/latest', 30],
+      // 版块简介多语言：发现页按需拉（bootstrap 不再携带），站点结构低频变更，C4 归 static 档
+      ['/api/forums/briefs', TIER_TTL.static],
+      ['/api/tags', TIER_TTL.static],
+      ['/api/online', TIER_TTL.volatile],
+      ['/api/posts/latest', TIER_TTL.volatile],
       ['/api/rank/users', 600],
       ['/api/rank/threads', 3600],
-      ['/api/rank/forum', 300],
-      ['/api/rank/list', 300],
-      ['/api/threads/hot-favorites', 300],
-      ['/api/threads/7/hot-posts', 60],
-      ['/api/insert-codes', 60],
-      ['/api/quick-reply-message', 300],
+      ['/api/rank/forum', TIER_TTL.static],
+      ['/api/threads/hot-favorites', TIER_TTL.static],
+      ['/api/threads/7/hot-posts', TIER_TTL.list],
+      ['/api/insert-codes', TIER_TTL.list],
+      ['/api/quick-reply-message', TIER_TTL.static],
       // 价格/通道后台可变且无全网络 purge：TTL 压到 30s，避免旧价展示与已停用通道
-      ['/api/vip/plans', 30],
-      ['/api/payment-providers', 30],
-      ['/api/checkin', 30],
+      ['/api/vip/plans', TIER_TTL.volatile],
+      ['/api/payment-providers', TIER_TTL.volatile],
+      ['/api/checkin', TIER_TTL.volatile],
+      // P1（v2.7.0）：高频公共只读端点纳入边缘缓存，与既有规则互不抢占
+      ['/api/search', TIER_TTL.volatile],
+      ['/api/posts/7/replies', TIER_TTL.volatile],
+      ['/api/threads/7/favoriters', TIER_TTL.volatile],
+      ['/api/users/7/following', TIER_TTL.volatile],
+      ['/api/users/7/followers', TIER_TTL.volatile],
+      ['/api/announcements', TIER_TTL.static],
+      ['/api/theme/active', TIER_TTL.static],
     ];
     for (const [path, ttl] of required) expect(ttlOf(path), `${path} 的边缘 TTL`).toBe(ttl);
+    // C4 分层：四档 TTL 数值固定，列表/详情/静态/易变不得串档
+    expect(TIER_TTL).toEqual({ volatile: 30, list: 60, detail: 120, static: 600 });
     // 详情页与 hot-posts 是同级路径，细节规则不能互相覆盖
     expect(ttlOf('/api/threads/7')).toBe(120);
     // 付费/写侧接口必须仍在白名单外
     for (const path of ['/api/me', '/api/orders/abc', '/api/my/favorites', '/api/threads/7/paylist']) {
       expect(ttlOf(path), `${path} 不应参与边缘缓存`).toBeUndefined();
     }
+    // C2：rank/list 契约是「实时查询无缓存」，与 rank/users|threads|forum 的聚合缓存分开
+    expect(ttlOf('/api/rank/list')).toBeUndefined();
+  });
+
+  it('C2：/api/rank/list 不产生公共缓存副本', async () => {
+    const { res, source } = await hit('/api/rank/list');
+    expect(res.headers.get('x-edge-cache')).toBeNull();
+    expect(freshEntries().length).toBe(0);
+    expect(source.calls.length).toBeGreaterThan(0); // 真回源，实时查询
   });
 
   it('配置类接口（/api/insert-codes）命中边缘后不再读 bbs_kv', async () => {
@@ -530,14 +588,43 @@ describe('边缘缓存：SPA 壳 HTML（人类页面导航）', () => {
     expect(s.count()).toBe(1);
   });
 
-  it('任意深链共用同一条副本（键与请求路径无关）', async () => {
+  it('非主题深链共用同一条副本；主题页按 tid 单独成键（首图 preload 需随壳走）', async () => {
     const s = countingEnv();
     await hit('/', {}, s as never);
+    const forum = await hit('/forum/1', {}, s as never);
+    // 非主题深链仍与首页共享单副本（键与路径无关，命中率不被长尾摊薄）
+    expect(forum.res.headers.get('x-edge-cache')).toBe('HIT');
     const deep = await hit('/thread/2', {}, s as never);
-    expect(deep.res.headers.get('x-edge-cache')).toBe('HIT');
-    expect(s.count()).toBe(1);
-    // 全站只占一条壳条目（键是固定 URL，不随深链摊薄）
-    expect(Array.from(edge.entries.keys()).filter((k) => k.endsWith('/__fi/spa-shell'))).toHaveLength(1);
+    // 主题页首图 preload 是 per-tid 内容，必须单独成键，故首次为 MISS
+    expect(deep.res.headers.get('x-edge-cache')).toBe('MISS');
+    const deepAgain = await hit('/thread/2', {}, s as never);
+    expect(deepAgain.res.headers.get('x-edge-cache')).toBe('HIT');
+    expect(Array.from(edge.entries.keys()).filter((k) => k.includes('/__fi/spa-shell'))).toHaveLength(2);
+  });
+
+  it('主题页壳注入首图 preload，srcset 与正文 img 同口径；无附件图则静默跳过', async () => {
+    const withImage = fakeD1Sql([
+      { test: /message_fmt FROM bbs_post/, first: { message_fmt: '<img src="/api/attachments/151/preview">' } },
+      ...rules().filter((r) => !/message_fmt FROM bbs_post/.test(r.test.source)),
+    ]);
+    const env = {
+      env: {
+        DB: withImage.db,
+        CACHE: fakeKv(),
+        FILES: fakeR2(),
+        ASSETS: fakeAssets(),
+        SITE_URL: 'http://localhost',
+      },
+    };
+    const res = await app.request('/thread/34', { headers: { cookie: 'csrf=token1' } }, env.env as never);
+    const html = await res.text();
+    expect(html).toContain('rel="preload"');
+    expect(html).toContain('as="image"');
+    expect(html).toContain('imagesrcset="/api/attachments/151/preview?t=1 400w');
+
+    // 无附件图：不输出 image preload，页面余下注入照常
+    const plain = await app.request('/thread/35', { headers: { cookie: 'csrf=token1' } }, envFor().env as never);
+    expect(await plain.text()).not.toContain('imagesrcset=');
   });
 
   it('浏览器短缓存：HIT 与 MISS 同口径（max-age=120，对齐 SHELL_TTL 陈旧窗口）', async () => {

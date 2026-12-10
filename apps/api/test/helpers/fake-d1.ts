@@ -50,6 +50,10 @@ export interface SqlRule {
 const INFRA_RULES: SqlRule[] = [
   { test: /INSERT INTO bbs_runtime/, rows: [], changes: 1 },
   { test: /SELECT k,v FROM bbs_runtime/, rows: [] },
+  /* A2 写频控：几乎所有发帖/回帖/附件写路径都会打这条原子 UPSERT，逐测试补规则既冗长又易漏。
+     默认返回 cnt=1（放行）；需要验证限流语义的用例用显式规则覆盖。 */
+  { test: /INSERT INTO bbs_rate_counter/, first: { cnt: 1 } },
+  { test: /DELETE FROM bbs_rate_counter/, rows: [], changes: 0 },
 ];
 
 /** 按 SQL 模式分发的测试替身（路由集成测试用；未匹配的 SQL 直接抛错防漂移） */

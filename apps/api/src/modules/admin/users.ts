@@ -21,7 +21,7 @@ import type { D1b, Stmt } from '../../core/db';
 import { loadGrouplist, reqIp } from '../../core/loaders';
 import { USER_ADMIN_LIST_COLS } from '../../core/db/columns';
 import { hashPassword } from '../../core/auth';
-import { isEmail, isPassword, isUsername } from '../../core/auth/validate';
+import { isEmail, isNickname, isPassword, isUsername } from '../../core/auth/validate';
 import { destroyUserSessions, ipToLong, ipToStr } from '../../core/auth/session';
 
 import { as01, core, getExecCtx, intParam, patchRuntime, randomPresetAvatar, readJson, totalPageOf, type ReadEnv } from '../shared';
@@ -31,6 +31,16 @@ import type { Cache } from '../../core/cache';
 
 type Ctx = Context<ReadEnv>;
 const now = () => Math.floor(Date.now() / 1000);
+
+/**
+ * A1：用户管理是高危全站写接口——adminGuard 的 `all` 位对 fid=0 全站运营同样为 true，
+ * 若只凭 all 放行，运营可建/改 gid=1 超管账号形成持久化提权。与 staff.ts requireAll 同口径：
+ * 只认 isGidAdmin（gid=1 真超管），全站 ops 一律 403。
+ */
+function requireGidAdmin(c: Ctx): void {
+  const scope = c.get('adminScope');
+  if (!scope?.isGidAdmin) throw new AppError(Code.NO_PERMISSION, c.get('t')('guard.denied'), {}, 403);
+}
 
 /** 改名反规范化回写（§5.2/§20 设计承诺落地，照 backfillAvatar 模式）：
   *  username 按 uid、lastusername 按 lastuid 各一条全量 UPDATE，`<> 新值` 守卫使
@@ -85,6 +95,7 @@ export function adminUserRoutes(): Hono<ReadEnv> {
 
   // ---------------- 建号 ----------------
   app.post('/api/admin/users', async (c) => {
+    requireGidAdmin(c);
     const { db } = core(c);
     const t = c.get('t');
     const b = await readJson(c);
@@ -98,6 +109,9 @@ export function adminUserRoutes(): Hono<ReadEnv> {
     if (eerr) throw new AppError(Code.FORM_INVALID_EMAIL, eerr);
     const uerr = isUsername(username, t);
     if (uerr) throw new AppError(Code.FORM_INVALID_USERNAME, uerr);
+    const nickname = String(b.nickname ?? '').trim() || username;
+    const nerr = isNickname(nickname, t);
+    if (nerr) throw new AppError(Code.VALIDATION_ERROR, nerr);
     // gid 必须指向已存在的用户组（原实现仅校验整数，可落出负数/不存在组的孤儿用户）
     const grp = await db.prepare<{ gid: number }>('SELECT gid FROM bbs_group WHERE gid = ?').bind(gid).first<{ gid: number }>();
     if (!grp) throw new AppError(Code.NOT_FOUND, t('common.groupNotFound'));
@@ -110,11 +124,12 @@ export function adminUserRoutes(): Hono<ReadEnv> {
 
     const ts = now();
     const stored = await hashPassword(password);
+    // 未提供 nickname 时初始化为 username（0037）：用户名为唯一标识，昵称随后可由本人或管理员修改。
     const r = await db
       .prepare<{ uid: number }>(
-        'INSERT INTO bbs_user (gid,email,username,password,salt,create_ip,create_date,logins,login_date,login_ip,avatar,avatar_auto) VALUES (?,?,?,?,?,?,?,0,?,?,0,?) RETURNING uid',
+        'INSERT INTO bbs_user (gid,email,username,nickname,password,salt,create_ip,create_date,logins,login_date,login_ip,avatar,avatar_auto) VALUES (?,?,?,?,?,?,?,?,0,?,?,0,?) RETURNING uid',
       )
-      .bind(gid, email, username, stored, '', ipToLong(reqIp(c)), ts, ts, 0, randomPresetAvatar())
+      .bind(gid, email, username, nickname, stored, '', ipToLong(reqIp(c)), ts, ts, 0, randomPresetAvatar())
       .first<{ uid: number }>();
     const uid = Number(r?.uid ?? 0);
     if (!uid) throw new AppError(Code.SYSTEM_ERROR, t('admin.createFailed'));
@@ -123,14 +138,17 @@ export function adminUserRoutes(): Hono<ReadEnv> {
 
   // ---------------- 改资料（仅更新变化字段） ----------------
   app.put('/api/admin/users/:uid', async (c) => {
+    requireGidAdmin(c);
     const { db, cache } = core(c);
     const t = c.get('t');
     const uid = intParam(c.req.param('uid'));
     if (!uid) throw new AppError(Code.VALIDATION_ERROR, t('common.uidInvalid'));
     const old = await db
-      .prepare<{ uid: number; gid: number; email: string; username: string; ok: number }>('SELECT uid,gid,email,username,ok FROM bbs_user WHERE uid = ?')
+      .prepare<{ uid: number; gid: number; email: string; username: string; nickname: string; ok: number }>(
+        'SELECT uid,gid,email,username,nickname,ok FROM bbs_user WHERE uid = ?',
+      )
       .bind(uid)
-      .first<{ uid: number; gid: number; email: string; username: string; ok: number }>();
+      .first<{ uid: number; gid: number; email: string; username: string; nickname: string; ok: number }>();
     if (!old) throw new AppError(Code.NOT_FOUND, t('common.userNotFound'));
 
     const b = await readJson(c);
@@ -159,12 +177,33 @@ export function adminUserRoutes(): Hono<ReadEnv> {
         set.push('username = ?');
         vals.push(username);
         renamedTo = username;
+        // 昵称未自定义（仍与旧用户名相同）时随改名同步，避免显示名停留在旧用户名造成识别错位。
+        if (String(old.nickname ?? '') === String(old.username)) {
+          set.push('nickname = ?');
+          vals.push(username);
+        }
+      }
+    }
+    if ('nickname' in b) {
+      const nickname = String(b.nickname ?? '').trim();
+      const nerr = isNickname(nickname, t);
+      if (nerr) throw new AppError(Code.VALIDATION_ERROR, nerr);
+      // 昵称允许重复，无需唯一校验；空串视作回落 username（存量账号口径）
+      if (nickname !== String(old.nickname ?? '')) {
+        set.push('nickname = ?');
+        vals.push(nickname);
       }
     }
     if ('gid' in b) {
       const gid = Number(b.gid);
-      if (!Number.isInteger(gid)) throw new AppError(Code.VALIDATION_ERROR, t('admin.groupInvalid'));
+      if (!Number.isInteger(gid) || gid < 0) throw new AppError(Code.VALIDATION_ERROR, t('admin.groupInvalid'));
+      // 双重闸门：即便将来有人放宽入口的 isGidAdmin 校验，非超管也不能把任意账号提成 gid=1
+      if (gid === GroupId.ADMIN && !c.get('adminScope')?.isGidAdmin) {
+        throw new AppError(Code.NO_PERMISSION, t('guard.denied'), {}, 403);
+      }
       if (gid !== Number(old.gid)) {
+        const grp = await db.prepare<{ gid: number }>('SELECT gid FROM bbs_group WHERE gid = ?').bind(gid).first<{ gid: number }>();
+        if (!grp) throw new AppError(Code.NOT_FOUND, t('common.groupNotFound'));
         set.push('gid = ?');
         vals.push(gid);
       }
@@ -201,6 +240,7 @@ export function adminUserRoutes(): Hono<ReadEnv> {
 
   // ---------------- 硬删（gid=1 保护 + 级联计数回退） ----------------
   app.delete('/api/admin/users/:uid', async (c) => {
+    requireGidAdmin(c);
     const { db, cache } = core(c);
     const t = c.get('t');
     const uid = intParam(c.req.param('uid'));

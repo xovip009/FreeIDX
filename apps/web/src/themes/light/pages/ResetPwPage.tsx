@@ -8,6 +8,7 @@ import { authSubmitCls, AuthAnnouncement } from '../../../components/AuthForms';
 import { IconInput } from '../../../components/ui';
 import { Icon } from '../../../components/icons';
 import { useLocalizedSetting, useT } from '../../../lib/i18n';
+import { themedBg } from '../../../lib/asset-url';
 import { useLight } from '../../../store/theme';
 import { SiteLogo } from '../../../components/SiteLogo';
 
@@ -83,20 +84,16 @@ export function ResetPwPage() {
   );
 
   return (
-    <div className="flex min-h-[calc(100vh_-_10rem)] items-center justify-center py-10">
+    <div className="flex min-h-[calc(100dvh_-_10rem)] items-center justify-center py-10">
       <section className="zh-card mx-auto w-full max-w-[900px] overflow-hidden">
         <div className="flex">
           {/* 左栏：登录背景图（<lg 隐藏） */}
           <div
-            className={
-              light.loginPageBanner
-                ? 'hidden w-1/2 bg-cover bg-center lg:block'
-                : 'hidden w-1/2 bg-[url(/theme-light/login_bg.webp)] bg-cover bg-center lg:block'
-            }
+            className="hidden w-1/2 bg-cover bg-center lg:block"
             style={
               light.loginPageBanner
                 ? { backgroundImage: `url(${light.loginPageBanner})` }
-                : undefined
+                : { backgroundImage: themedBg('/theme-light/login_bg.webp') }
             }
             aria-hidden="true"
           />
@@ -104,7 +101,8 @@ export function ResetPwPage() {
           <div className="relative flex-1 p-8 lg:p-12">
             {/* 右上角装饰图 */}
             <div
-              className="pointer-events-none absolute right-0 top-0 size-[400px] bg-[url(/theme-light/login_top_bg.webp)] bg-contain bg-no-repeat opacity-70"
+              className="pointer-events-none absolute right-0 top-0 size-[400px] bg-contain bg-no-repeat opacity-70"
+              style={{ backgroundImage: themedBg('/theme-light/login_top_bg.webp') }}
               aria-hidden="true"
             />
             <div className="relative">

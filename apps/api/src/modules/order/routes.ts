@@ -8,7 +8,9 @@
 import { Hono, type Context } from 'hono';
 import { Code, type PayOrder } from '@freeidx/shared';
 import { AppError, ok } from '../../middleware/envelope';
-import { loadViewer } from '../../core/loaders';
+import { loadViewer, reqIp } from '../../core/loaders';
+import { ipToLong } from '../../core/auth/session';
+import { ACTION_LIMITS, actionRateAllow } from '../../core/rate-limit';
 import type { D1b } from '../../core/db';
 import { createOrder, findPlan, getOrder, listEnabledPlans, type VipPlanRow } from '../../core/order';
 import { acceptCurrency, listReadyProviders } from '../../core/payment/registry';
@@ -16,6 +18,7 @@ import { intParam, type ReadEnv } from '../shared';
 
 type Ctx = Context<ReadEnv>;
 const now = () => Math.floor(Date.now() / 1000);
+const ipLongOf = (c: Ctx): number => ipToLong(reqIp(c));
 
 function planDto(p: VipPlanRow): Record<string, unknown> {
   let perks: unknown = {};
@@ -58,6 +61,10 @@ async function placeOrder(c: Ctx): Promise<Response> {
   const core = { db: c.get('db'), cache: c.get('cache') };
   const v = await loadViewer(core.cache, core.db, c);
   if (v.uid <= 0) throw new AppError(Code.NOT_LOGIN, t('common.pleaseLogin'));
+  // F1：下单分钟闸。挡脚本批量创建 pending 单占用外部通道额度。
+  if (!(await actionRateAllow(core.db, 'order', v.uid, ipLongOf(c), ACTION_LIMITS.order))) {
+    throw new AppError(Code.RATE_LIMITED, t('write.tooFast'));
+  }
   let b: Record<string, unknown>;
   try {
     b = await c.req.json<Record<string, unknown>>();

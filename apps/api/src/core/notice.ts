@@ -34,19 +34,30 @@ function noticeSubstr(s: string, len = 20): string {
   return cps.length > len ? cps.slice(0, len).join('') + '...' : escaped;
 }
 
-/** 发送单条消息：fromuid/recvuid 为空或相同不发；返回 nid / null */
+/**
+ * 发送单条消息：fromuid/recvuid 为空或相同不发；返回 nid / null。
+ * cid（0042 私信会话）与 reply_to_nid（回帖过审补发去重）缺省 0，不影响非会话场景。
+ */
 export async function noticeSend(
   db: D1b,
-  args: { fromuid: number; recvuid: number; message: string; type?: number; ts?: number },
+  args: {
+    fromuid: number;
+    recvuid: number;
+    message: string;
+    type?: number;
+    ts?: number;
+    cid?: number;
+    replyToNid?: number;
+  },
 ): Promise<number | null> {
   const { fromuid, recvuid, message } = args;
   if (!fromuid || !recvuid || fromuid === recvuid) return null;
   const type = args.type || NoticeType.OTHER;
   const row = await db
     .prepare<{ nid: number }>(
-      'INSERT INTO bbs_notice (fromuid,recvuid,create_date,isread,type,message) VALUES (?,?,?,0,?,?) RETURNING nid',
+      'INSERT INTO bbs_notice (fromuid,recvuid,create_date,isread,type,message,cid,reply_to_nid) VALUES (?,?,?,0,?,?,?,?) RETURNING nid',
     )
-    .bind(fromuid, recvuid, args.ts ?? Math.floor(Date.now() / 1000), type, message)
+    .bind(fromuid, recvuid, args.ts ?? Math.floor(Date.now() / 1000), type, message, args.cid ?? 0, args.replyToNid ?? 0)
     .first<{ nid: number }>();
   return row ? Number(row.nid) : null;
 }
@@ -56,20 +67,50 @@ export async function noticeSend(
  * 但合并为单次 DB.batch —— 1 子请求 N 条语句（§7），批量版务/审核通知不再随条目数线性增长。
  * 批量场景调用方不使用自增 nid，故不返回。
  */
-export async function noticeSendMany(
-  db: D1b,
-  items: { fromuid: number; recvuid: number; message: string; type?: number; ts?: number }[],
-): Promise<void> {
+export interface NoticeItem {
+  fromuid: number;
+  recvuid: number;
+  message: string;
+  type?: number;
+  ts?: number;
+  cid?: number;
+  replyToNid?: number;
+}
+
+/**
+ * 构造通知 INSERT 语句（不执行）：审核过审等场景需要把通知与 posts+1/尾列写入放进同一个 batch。
+ * A6 去重：带 reply_to_nid 的通知改为 INSERT ... SELECT ... WHERE NOT EXISTS，
+ * 两条并发过审同时看到「未发过」时，数据库侧只会插入一条（无唯一索引，故用 WHERE NOT EXISTS）。
+ */
+export function noticeStmts(db: D1b, items: NoticeItem[]): Stmt[] {
   const dfltTs = Math.floor(Date.now() / 1000);
   const stmts: Stmt[] = [];
   for (const it of items) {
     if (!it.fromuid || !it.recvuid || it.fromuid === it.recvuid) continue;
-    stmts.push(
-      db
-        .prepare('INSERT INTO bbs_notice (fromuid,recvuid,create_date,isread,type,message) VALUES (?,?,?,0,?,?)')
-        .bind(it.fromuid, it.recvuid, it.ts ?? dfltTs, it.type || NoticeType.OTHER, it.message),
-    );
+    const type = it.type || NoticeType.OTHER;
+    const replyToNid = it.replyToNid ?? 0;
+    if (replyToNid > 0) {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO bbs_notice (fromuid,recvuid,create_date,isread,type,message,cid,reply_to_nid)
+             SELECT ?,?,?,0,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM bbs_notice WHERE reply_to_nid = ? AND type = ?)`,
+          )
+          .bind(it.fromuid, it.recvuid, it.ts ?? dfltTs, type, it.message, it.cid ?? 0, replyToNid, replyToNid, type),
+      );
+    } else {
+      stmts.push(
+        db
+          .prepare('INSERT INTO bbs_notice (fromuid,recvuid,create_date,isread,type,message,cid,reply_to_nid) VALUES (?,?,?,0,?,?,?,?)')
+          .bind(it.fromuid, it.recvuid, it.ts ?? dfltTs, type, it.message, it.cid ?? 0, replyToNid),
+      );
+    }
   }
+  return stmts;
+}
+
+export async function noticeSendMany(db: D1b, items: NoticeItem[]): Promise<void> {
+  const stmts = noticeStmts(db, items);
   if (stmts.length) await db.batch(stmts);
 }
 

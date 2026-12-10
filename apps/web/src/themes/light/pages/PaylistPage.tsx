@@ -59,7 +59,8 @@ export function PaylistPage() {
         bodyClass="p-0"
       >
         {q.isError && <p className="px-5 py-6 text-sm text-destructive">{(q.error as Error).message}</p>}
-        <table className="w-full border-collapse text-sm">
+        <div className="overflow-x-auto">
+        <table className="w-full min-w-[480px] border-collapse text-sm">
           <thead>
             <tr className="bg-lt-soft text-xs text-lt-grey">
               <th className="w-[30%] px-5 py-2.5 text-left font-medium">{t('time_label')}</th>
@@ -80,6 +81,7 @@ export function PaylistPage() {
             ))}
           </tbody>
         </table>
+        </div>
         {q.isSuccess && d && d.list.length === 0 && (
           <p className="py-10 text-center text-sm text-lt-grey">{t('no_purchase_records')}</p>
         )}

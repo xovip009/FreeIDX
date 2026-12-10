@@ -34,6 +34,7 @@ const EmailSettingPage = lazyPage(() => import('./admin/pages/EmailSettingPage')
 const ForumListPage = lazyPage(() => import('./admin/pages/ForumListPage'), 'ForumListPage');
 const ForumEditPage = lazyPage(() => import('./admin/pages/ForumEditPage'), 'ForumEditPage');
 const ThreadAdminPage = lazyPage(() => import('./admin/pages/ThreadAdminPage'), 'ThreadAdminPage');
+const CollectionAdminPage = lazyPage(() => import('./admin/pages/CollectionAdminPage'), 'CollectionAdminPage');
 const GroupListPage = lazyPage(() => import('./admin/pages/GroupListPage'), 'GroupListPage');
 const GroupEditPage = lazyPage(() => import('./admin/pages/GroupEditPage'), 'GroupEditPage');
 const UserListPage = lazyPage(() => import('./admin/pages/UserListPage'), 'UserListPage');
@@ -48,6 +49,16 @@ const ModlogPage = lazyPage(() => import('./admin/pages/ModlogPage'), 'ModlogPag
 const AiAuditPage = lazyPage(() => import('./admin/pages/AiAuditPage'), 'AiAuditPage');
 const SlowQueryPage = lazyPage(() => import('./admin/pages/SlowQueryPage'), 'SlowQueryPage');
 const ExportPage = lazyPage(() => import('./admin/pages/ExportPage'), 'ExportPage');
+const BackupPage = lazyPage(() => import('./admin/pages/BackupPage'), 'BackupPage');
+const ModerationPage = lazyPage(() => import('./admin/pages/ModerationPage'), 'ModerationPage');
+/* B3 后台角色 / B4 统一审核工作台：与内容治理同属运行维护分组 */
+const StaffPage = lazyPage(() => import('./admin/pages/StaffPage'), 'StaffPage');
+const WorkbenchPage = lazyPage(() => import('./admin/pages/WorkbenchPage'), 'WorkbenchPage');
+const StatsPage = lazyPage(() => import('./admin/pages/StatsPage'), 'StatsPage');
+const PerfPage = lazyPage(() => import('./admin/pages/PerfPage'), 'PerfPage');
+const ConfigSearchPage = lazyPage(() => import('./admin/pages/ConfigSearchPage'), 'ConfigSearchPage');
+const ConfigAuditPage = lazyPage(() => import('./admin/pages/ConfigAuditPage'), 'ConfigAuditPage');
+const ActionAuditPage = lazyPage(() => import('./admin/pages/ActionAuditPage'), 'ActionAuditPage');
 const ExtensionPage = lazyPage(() => import('./admin/pages/ExtensionPage'), 'ExtensionPage');
 const ExtensionEditPage = lazyPage(() => import('./admin/pages/ExtensionEditPage'), 'ExtensionEditPage');
 const VipPlanPage = lazyPage(() => import('./admin/pages/VipPlanPage'), 'VipPlanPage');
@@ -90,6 +101,7 @@ function AdminRoutes() {
           <Route path="forums/new" element={<ForumEditPage />} />
           <Route path="forums/:fid/edit" element={<ForumEditPage />} />
           <Route path="threads" element={<ThreadAdminPage />} />
+          <Route path="collections" element={<CollectionAdminPage />} />
           <Route path="groups" element={<GroupListPage />} />
           <Route path="groups/:gid/edit" element={<GroupEditPage />} />
           <Route path="users" element={<UserListPage />} />
@@ -104,7 +116,18 @@ function AdminRoutes() {
           <Route path="modlogs" element={<ModlogPage />} />
           <Route path="ai/audit" element={<AiAuditPage />} />
           <Route path="slow-queries" element={<SlowQueryPage />} />
+          <Route path="moderation" element={<ModerationPage />} />
+          {/* B3 后台角色授权 / B4 统一审核工作台 */}
+          <Route path="staff" element={<StaffPage />} />
+          <Route path="workbench" element={<WorkbenchPage />} />
+          {/* A1 访问统计看板 / D1 配置搜索 / D2 配置变更审计 */}
+          <Route path="stats" element={<StatsPage />} />
+          <Route path="perf" element={<PerfPage />} />
+          <Route path="config-search" element={<ConfigSearchPage />} />
+          <Route path="config-audit" element={<ConfigAuditPage />} />
+          <Route path="action-audit" element={<ActionAuditPage />} />
           <Route path="export" element={<ExportPage />} />
+          <Route path="backup" element={<BackupPage />} />
           <Route path="extensions" element={<ExtensionPage />} />
           <Route path="extensions/:id" element={<ExtensionEditPage />} />
           {/* 支付管理三页（本项目新增，§15.4） */}
@@ -196,6 +219,12 @@ export function App() {
             <Route path="/new" element={<ThemeRoute name="compose" />} />
             <Route path="/forum/:fid/new" element={<ThemeRoute name="compose" />} />
             <Route path="/search" element={<ThemeRoute name="search" />} />
+            {/* C3 内容合集 / 专题：列表 + 详情（slug）同页 */}
+            <Route path="/collections" element={<ThemeRoute name="collection" />} />
+            <Route path="/collections/:slug" element={<ThemeRoute name="collection" />} />
+            {/* C1 标签/话题聚合页：标签云 + 单标签主题列表 */}
+            <Route path="/tags" element={<ThemeRoute name="tags" />} />
+            <Route path="/tags/:tag" element={<ThemeRoute name="tags" />} />
             {/* 发现页（聚合页）+ 排行榜页 */}
             <Route path="/discovery" element={<ThemeRoute name="discovery" />} />
             <Route path="/rank" element={<ThemeRoute name="rank" />} />

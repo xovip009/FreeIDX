@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { i18nSplitPlugin } from '../../scripts/i18n-split.plugin';
+import { withStylesheetPriority } from '../../packages/shared/src/critical-css';
 
 const webRoot = dirname(fileURLToPath(import.meta.url));
 
@@ -82,6 +83,52 @@ function vendorChunkOf(id: string): string | undefined {
   if (pkg.startsWith('@tanstack/')) return 'vendor-query';
   if (pkg === 'zustand') return 'vendor-zustand';
   if (pkg.startsWith('@tiptap/') || pkg.startsWith('prosemirror-')) return 'vendor-editor';
+  // @uiw/react-md-editor 本体：Markdown 编辑器懒加载，独立 chunk 不进首屏。
+  // 传递依赖另拆 vendor-markdown：此前二者合并单块约 1.07MB，超过 900KB 告警线且告警被忽略。
+  if (pkg.startsWith('@uiw/react-md-editor') || pkg.startsWith('@uiw/react-markdown-preview')) return 'vendor-md-editor';
+  // 代码高亮语法包体积独立于解析栈且体量大，再拆一层，避免任一 chunk 越过 900KB 告警线
+  if (pkg === 'refractor' || pkg === 'lowlight' || pkg === 'highlight.js' || pkg === 'prismjs') return 'vendor-md-highlight';
+  /**
+   * P4 显式认领：@uiw/react-md-editor 的**传递依赖**（markdown/unified/rehype/remark/micromark/
+   * mdast/hast/unist 栈 + 代码高亮 refractor/prismjs/lowlight/highlight.js）。
+   * 此前这些包靠 Rollup 默认规则并进 vendor-md-editor（隐式），升级或依赖图变化时可能被
+   * 默认分进入口或其他 lazy chunk；显式声明使归属确定。
+   * 只认领「md-editor 专属」包：不认领 clsx/@babel/runtime/react-is/escape-string-regexp 等
+   * 与入口共享的包（否则会把 vendor-md-editor 拉进 eager 图，反而破坏懒加载）。
+   */
+  if (
+    pkg.startsWith('rehype') ||
+    pkg.startsWith('remark') ||
+    pkg.startsWith('micromark') ||
+    pkg.startsWith('mdast-util-') ||
+    pkg.startsWith('hast-util-') ||
+    pkg.startsWith('unist-util-') ||
+    pkg.startsWith('vfile') ||
+    pkg === 'hastscript' ||
+    pkg === 'unified' ||
+    pkg === 'refractor' ||
+    pkg === 'lowlight' ||
+    pkg === 'highlight.js' ||
+    pkg === 'prismjs' ||
+    pkg === 'bail' ||
+    pkg === 'trough' ||
+    pkg === 'devlop' ||
+    pkg === 'zwitch' ||
+    pkg === 'is-plain-obj' ||
+    pkg === 'property-information' ||
+    pkg === 'web-namespaces' ||
+    pkg === 'decode-named-character-reference' ||
+    pkg === 'parse-entities' ||
+    pkg === 'stringify-entities' ||
+    pkg === 'ccount' ||
+    pkg === 'longest-streak' ||
+    pkg === 'space-separated-tokens' ||
+    pkg === 'comma-separated-tokens' ||
+    pkg === 'trim-lines' ||
+    pkg.startsWith('character-entities') ||
+    pkg === 'character-reference-invalid'
+  )
+    return 'vendor-markdown';
   return undefined;
 }
 
@@ -117,6 +164,33 @@ function preloadMapPlugin(): Plugin {
   };
 }
 
+/**
+ * B6 关键 CSS 提权（构建期幂等）：
+ *  - 主样式是渲染阻塞资源，浏览器默认已按 High 取；这里显式 fetchpriority="high" 与项目
+ *    既有的 bootstrap/字体/首图提权口径一致（见 core/preload-map.ts、core/shell-preload.ts），
+ *    避免部分内核把它排在入口 JS 之后而拖慢首次有样式绘制。
+ *  - 骨架屏 CSS 本就内联在 index.html 的 <head>（FCP 首个像素只等 HTML），不动它、不引入
+ *    CSS 异步加载（那会造成 FOUC、破坏排版与编辑器铁律），只做无损提权。
+ */
+function criticalCssPlugin(): Plugin {
+  return {
+    name: 'freeidx-critical-css',
+    apply: 'build',
+    // index.html 由 Vite 内部插件在 generateBundle 阶段才生成，这里用 closeBundle 读已落盘产物，
+    // 保证拿到最终的 stylesheet link（用 generateBundle 会因插件顺序读不到而静默跳过）。
+    closeBundle() {
+      const indexPath = resolve(webRoot, 'dist/index.html');
+      try {
+        const html = readFileSync(indexPath, 'utf8');
+        const out = withStylesheetPriority(html);
+        if (out !== html) writeFileSync(indexPath, out, 'utf8');
+      } catch {
+        // 产物不存在时静默跳过（如仅 dev 构建）：渐进增强，不阻断
+      }
+    },
+  };
+}
+
 export default defineConfig({
   // 构建期确定版本与提交，运行时不发额外请求；后台「版本更新」页直接读取
   define: {
@@ -131,6 +205,7 @@ export default defineConfig({
     tailwindcss(),
     i18nSplitPlugin(resolve(webRoot, '../../packages/shared/src/i18n')),
     preloadMapPlugin(),
+    criticalCssPlugin(),
   ],
   server: {
     proxy: {

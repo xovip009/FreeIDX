@@ -1,9 +1,9 @@
 /**
- * 视频外链 → 内嵌播放器（B 站 / YouTube / Vimeo / 优酷）。
+ * 视频外链 → 内嵌播放器（B 站 / YouTube / Vimeo / 优酷）与直链视频文件（mp4/webm/ogg 等）。
  *
  * 单一事实来源：前端「插入视频」按钮用 toVideoEmbed 把分享链接换算成播放器地址，
- * 服务端 xnHtmlSafe（apps/api/src/core/sanitize.ts）用同一份白名单校验 iframe/embed 的 src。
- * 两边不同步的后果是「编辑器里能播、发出去被清空」，改动只需改本文件。
+ * 服务端 xnHtmlSafe（apps/api/src/core/sanitize.ts）用同一份白名单校验 iframe/embed 的 src
+ * 与 video 的 src。两边不同步的后果是「编辑器里能播、发出去被清空」，改动只需改本文件。
  */
 
 /** 允许内嵌的播放器地址白名单（iframe/embed 的 src） */
@@ -13,6 +13,9 @@ const EMBED_SRC_PATTERNS: RegExp[] = [
   /^https?:\/\/player\.bilibili\.com\/player\.html\?[^'"\\<>\s]+$/i,
   /^https?:\/\/player\.vimeo\.com\/video\/\d+(?:\?[^'"\\<>\s]*)?$/i,
 ];
+
+/** 直链视频文件扩展名（<video> 播放器，非 iframe） */
+const DIRECT_VIDEO_EXT = /\.(mp4|webm|ogg|ogv|m4v|mov|avi)$/i;
 
 /** 内嵌播放器默认尺寸（16:9），前端落库时同时写入 width/height 属性 */
 const EMBED_WIDTH = 640;
@@ -24,6 +27,14 @@ export function isVideoEmbedSrc(src: string): boolean {
   return s !== '' && EMBED_SRC_PATTERNS.some((re) => re.test(s));
 }
 
+/** src 是否为直链视频文件（服务端 <video> 白名单与前端解析共用；单文件 <video> 直接播） */
+export function isDirectVideoSrc(src: string): boolean {
+  const s = src.trim();
+  if (!s) return false;
+  const u = parseUrl(s);
+  return !!u && DIRECT_VIDEO_EXT.test(u.pathname);
+}
+
 export interface VideoEmbed {
   /** 可内嵌播放的绝对地址 */
   src: string;
@@ -31,13 +42,20 @@ export interface VideoEmbed {
   height: number;
   /** 播放器标题（供 iframe title，读屏可辨） */
   title: string;
+  /** iframe=平台播放器（B站/YT/Vimeo/优酷）；file=直链视频 <video> */
+  kind: 'iframe' | 'file';
 }
 
 const YT_ID = /^[\w-]{6,20}$/;
 const BILI_BV = /^BV[0-9A-Za-z]{10}$/;
 
 function embed(src: string, title: string): VideoEmbed {
-  return { src, width: EMBED_WIDTH, height: EMBED_HEIGHT, title };
+  return { src, width: EMBED_WIDTH, height: EMBED_HEIGHT, title, kind: 'iframe' };
+}
+
+/** 直链视频文件（mp4/webm/ogg 等）：前端落成 <video> 播放器 */
+function embedFile(src: string, title: string): VideoEmbed {
+  return { src, width: EMBED_WIDTH, height: EMBED_HEIGHT, title, kind: 'file' };
 }
 
 function parseUrl(text: string): URL | null {
@@ -110,6 +128,11 @@ export function toVideoEmbed(raw: string): VideoEmbed | null {
     if (host === 'player.youku.com') return isVideoEmbedSrc(u.href) ? embed(asEmbedUrl(u.href), 'Youku') : null;
     const m = /^\/v_show\/id_([\w=]+)\.html$/.exec(path);
     return m ? embed(`https://player.youku.com/embed/${m[1]}`, 'Youku') : null;
+  }
+
+  // 直链视频文件（mp4/webm/ogg/ogv/m4v/mov/avi）：落成 <video> 播放器（非 iframe）
+  if (DIRECT_VIDEO_EXT.test(path)) {
+    return embedFile(asEmbedUrl(u.href), 'Video');
   }
 
   return null;

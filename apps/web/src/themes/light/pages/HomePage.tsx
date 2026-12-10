@@ -21,6 +21,7 @@ import {
   CardTabs,
   GuestCard,
   HomeSideNav,
+  QueryErrorRow,
   QuickHelpCard,
   SidePanel,
   UserSideCard,
@@ -120,6 +121,10 @@ export function HomePage() {
             {me.banReason ? ` · ${t('ban_reason_label', { reason: me.banReason })}` : ''}
           </Alert>
         )}
+        {/* 移动端签到入口（<lg）：右栏整块隐藏，故主列顶部补紧凑签到卡；与右栏共用 ['checkin'] 缓存，不额外发请求 */}
+        <div className="lg:hidden">
+          <CheckinCard compact />
+        </div>
         {/* 插入代码 index_main_start_htm：主列最新主题卡之前 */}
         <InsertCode html={insertCodes.index_main_start_htm} />
         {/* 主题列表卡（.card.card-threadlist：卡头 tabs + 列表 + 卡脚分页） */}
@@ -137,7 +142,7 @@ export function HomePage() {
         >
           {/* 内容语言筛选条（后台开启后显示；关闭时组件返回 null，连分隔线都不出现） */}
           <ContentLangBar wrap="bar" />
-          {q.isError && <p className="px-5 py-6 text-center text-sm text-destructive">{(q.error as Error).message}</p>}
+          {q.isError && <QueryErrorRow message={(q.error as Error).message} onRetry={() => void q.refetch()} retrying={q.isFetching} />}
           {/* 首次进入（无缓存页）：列表骨架 + 加载中提示，替代此前的空白卡片正文 */}
           {!q.data && q.isPending && <ThreadListSkeleton />}
           {q.data && <ThreadList data={q.data} baseHref={pageHref} />}

@@ -21,11 +21,7 @@ import type { Flash } from '../use-action';
 import { PLUGIN_TABS } from '../tabs';
 import { Alert, Button, ErrorState, TabBar } from '../ui';
 import { ExtIcon } from './ext-icon';
-
-/** manifest.name 取词：当前语言 → zh-cn → 任一可用 → 目录名 */
-export function extName(name: Record<string, string>, lang: string, id: string): string {
-  return name[lang] ?? name['zh-cn'] ?? Object.values(name)[0] ?? id;
-}
+import { extName } from '../extName';
 
 export function ExtensionPage() {
   const t = useAdminT();

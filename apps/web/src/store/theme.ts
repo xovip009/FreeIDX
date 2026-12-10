@@ -9,6 +9,7 @@
 import { create } from 'zustand';
 import { useEffect, useMemo } from 'react';
 import { useAuth } from './auth';
+import { themedAsset } from '../lib/asset-url';
 
 export interface LightSlide {
   name: string;
@@ -109,6 +110,18 @@ interface LightConfig {
   footerIconShow: boolean;
   /** 页脚版权行（theme_copyright_switch） */
   themeCopyrightSwitch: boolean;
+  /** 页脚版权文案（footer_copyright）：空串回落动态默认文案 */
+  footerCopyright: string;
+  /** 上传图片水印开关（image_watermark，出厂默认关） */
+  imageWatermark: boolean;
+  /** 上传图片水印文字（image_watermark_text，空串用站点名） */
+  imageWatermarkText: string;
+  /** 页脚访问统计条开关（visit_stat_show） */
+  visitStatShow: boolean;
+  /** 统计条是否显示本页数据（visit_stat_show_page） */
+  visitStatShowPage: boolean;
+  /** 统计条分组顺序（visit_stat_order：0/1） */
+  visitStatOrder: 0 | 1;
   /** 顶栏搜索框（nav_search_form） */
   navSearchForm: boolean;
   /** 顶栏金币/积分显示（header_gold_count） */
@@ -118,7 +131,7 @@ interface LightConfig {
   bodyFontStyle: 0 | 1 | 2;
   /** 主页背景设置开关 */
   userBgSwitch: boolean;
-  /** 可选背景数量（预设 /theme-light/bgimg/bg-1..N.png） */
+  /** 可选背景数量（内置 20 张 /theme-light/bgimg/bg-1..20.png） */
   userBgNum: number;
   darkMode: boolean;
   darkTime1: number;
@@ -132,7 +145,7 @@ const LIGHT_DEFAULTS: LightConfig = {
   slides: [],
   links: [],
   tags: [],
-  preNextThread: false,
+  preNextThread: true,
   summaryPic: 3,
   dockSwitch: false,
   showAllReply: true,
@@ -175,12 +188,18 @@ const LIGHT_DEFAULTS: LightConfig = {
   loginPageBanner: '',
   footerIconShow: true,
   themeCopyrightSwitch: true,
+  footerCopyright: '',
+  imageWatermark: false,
+  imageWatermarkText: '',
+  visitStatShow: true,
+  visitStatShowPage: true,
+  visitStatOrder: 0,
   navSearchForm: true,
   headerGoldCount: true,
   threadQuickAt: false,
   bodyFontStyle: 0,
   userBgSwitch: true,
-  userBgNum: 9,
+  userBgNum: 20,
   darkMode: false,
   darkTime1: 19,
   darkTime2: 7,
@@ -247,6 +266,9 @@ const LIGHT_OFF: LightConfig = {
   loginPageBanner: '',
   footerIconShow: false,
   themeCopyrightSwitch: false,
+  footerCopyright: '',
+  imageWatermark: false,
+  imageWatermarkText: '',
   navSearchForm: false,
   headerGoldCount: false,
   threadQuickAt: false,
@@ -257,7 +279,7 @@ const LIGHT_OFF: LightConfig = {
 export function userBgImage(bgimg: string | undefined, cfg: LightConfig): string | undefined {
   const n = Number(bgimg ?? 0);
   if (!cfg.userBgSwitch || !Number.isFinite(n) || n <= 0) return undefined;
-  return `url(/theme-light/bgimg/bg-${n}.png), url(/theme-light/bg-0.webp)`;
+  return `url(${themedAsset(`/theme-light/bgimg/bg-${n}.png`)}), url(${themedAsset('/theme-light/bg-0.webp')})`;
 }
 
 type ThemeMode = 'system' | 'auto' | 'day' | 'night';

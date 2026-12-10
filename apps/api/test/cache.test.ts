@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { Cache, policyFor, remember, l0Clear } from '../src/core/cache';
 import { D1b } from '../src/core/db';
-import { fakeD1 } from './helpers/fake-d1';
+import { fakeD1, fakeD1Sql, fakeKv } from './helpers/fake-d1';
 
 function makeEnv() {
   const kvStore = new Map<string, string>();
@@ -93,6 +93,39 @@ describe('三层缓存策略（§7 键表）', () => {
     await cache.del('forumlist');
     expect(cache.kvWrites).toBe(0);
     expect(kvStore.size).toBe(0);
+  });
+
+  /* A5：user:{uid} 承载安全字段（gid/banScope/banUntil/tv）。L0 是 isolate 级内存，
+     写路径 del() 只能清当前 isolate 的 L0，别的 isolate 会在 TTL 内继续拿旧 gid 放行。
+     改为 L2-only 后，del() 的 DELETE 落 D1，对所有 isolate 立即生效。 */
+  it('A5：user:{uid} 不含 L0；一个 isolate 删除后另一个 isolate 立即读不到旧安全字段', async () => {
+    const store = new Map<string, string>();
+    const fake = fakeD1Sql([
+      {
+        test: /SELECT v FROM bbs_cache/,
+        first: (p: readonly unknown[]) => {
+          const v = store.get(String(p[0]));
+          return v ? { v } : null;
+        },
+      },
+      { test: /REPLACE INTO bbs_cache/, apply: (p: readonly unknown[]) => void store.set(String(p[0]), String(p[1])) },
+      { test: /DELETE FROM bbs_cache/, apply: (p: readonly unknown[]) => void store.delete(String(p[0])) },
+    ]);
+    expect(policyFor('user:1').layers).not.toContain('L0');
+    expect(policyFor('user:1').layers).toContain('L2');
+
+    const env = { DB: fake.db, CACHE: fakeKv(), FILES: {}, SITE_URL: '' } as never;
+    const isolateA = new Cache(env, new D1b(fake.db as never));
+    const isolateB = new Cache(env, new D1b(fake.db as never));
+    await isolateA.set('user:1', { uid: 1, gid: 1, tv: 3, banScope: 0 });
+    expect(await isolateB.get('user:1')).toEqual({ uid: 1, gid: 1, tv: 3, banScope: 0 });
+
+    // 模拟另一 isolate 上的封禁/降组写路径：只调 del，不做任何 L0 操作
+    await isolateB.del('user:1');
+    expect(await isolateA.get('user:1')).toBeNull();
+    // 新装载拿到的是新 gid，旧安全字段不再被任何 isolate 命中
+    await isolateA.set('user:1', { uid: 1, gid: 101, tv: 4, banScope: 2 });
+    expect(await isolateB.get('user:1')).toMatchObject({ gid: 101, tv: 4, banScope: 2 });
   });
 
   it('KV 额度耗尽（get/put/delete 抛错）时 fail-soft：读按 miss、写删只告警，绝不抛给业务', async () => {

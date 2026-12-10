@@ -20,6 +20,8 @@ import { ipToStr } from '../../core/auth/session';
 import { loadGrouplist, loadSetting } from '../../core/loaders';
 import { as01, core, intParam, readJson, totalPageOf, type ReadEnv } from '../shared';
 import { purgeThread } from '../check/routes';
+import { buildReplyNoticeItems } from '../write/core';
+import { noticeStmts } from '../../core/notice';
 
 type Ctx = Context<ReadEnv>;
 /** 审核队列 page/size（后台约定，默认 20） */
@@ -257,7 +259,15 @@ export function adminCheckRoutes(): Hono<ReadEnv> {
             failed++;
             continue;
           }
-          const stmts: Stmt[] = [db.prepare('UPDATE bbs_post SET ok = ? WHERE pid = ? AND isfirst = 0').bind(opt, id) as unknown as Stmt];
+          // A6：CAS 翻转（AND ok <> ?），并发重复过审只有一条 changes=1
+          const flip = await db
+            .prepare('UPDATE bbs_post SET ok = ? WHERE pid = ? AND isfirst = 0 AND ok <> ?')
+            .bind(opt, id, opt)
+            .run();
+          if (Number(flip.meta?.changes ?? 0) === 0) {
+            continue; // 他方已审核到同一状态：不重复加分/通知
+          }
+          const stmts: Stmt[] = [];
           if (opt === 1 && Number(p.ok) !== 1) {
             stmts.push(
               db.prepare('UPDATE bbs_thread SET posts = posts + 1 WHERE tid = ?').bind(p.tid) as unknown as Stmt,
@@ -267,7 +277,15 @@ export function adminCheckRoutes(): Hono<ReadEnv> {
           } else if (opt !== 1 && Number(p.ok) === 1) {
             stmts.push(db.prepare('UPDATE bbs_thread SET posts = MAX(0, posts - 1) WHERE tid = ?').bind(p.tid) as unknown as Stmt);
           }
-          await db.batch(stmts);
+          // A6：通知与 posts+1/尾列同批，WHERE NOT EXISTS 数据库侧去重
+          if (opt === 1 && Number(p.ok) !== 1) {
+            try {
+              stmts.push(...noticeStmts(db, await buildReplyNoticeItems(db, id, t)));
+            } catch (e) {
+              console.warn('[admin check] reply notices failed (fail-soft):', e);
+            }
+          }
+          if (stmts.length) await db.batch(stmts);
         } else {
           // 用户：check_set_user_check（管理组 gid<6 不改审核态，与单条同口径）
           const target = await db.prepare<{ gid: number }>('SELECT gid FROM bbs_user WHERE uid = ?').bind(id).first<{ gid: number }>();

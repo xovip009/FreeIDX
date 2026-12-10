@@ -153,7 +153,10 @@ export interface PageData<T> {
 export interface AdminUserRow {
   uid: number;
   gid: number;
+  /** 注册时确定的全局唯一标识，不可由普通用户修改（管理员可改，改动会同步反规范化列） */
   username: string;
+  /** 可改显示名（0037），允许重复，空串回落 username */
+  nickname: string;
   avatar: number;
   threads: number;
   posts: number;

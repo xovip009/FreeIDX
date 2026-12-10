@@ -354,7 +354,9 @@ async function verifyWebhook(req: Request, cfg: PaypalCfg): Promise<ProviderEven
   if (type === 'PAYMENT.CAPTURE.REFUNDED' || type === 'PAYMENT.CAPTURE.REVERSED') {
     const ref = orderRefOf(resource);
     if (!ref) return null;
-    return { providerRef: ref, ...orderNoField, status: 'refunded', raw: resource };
+    // 退款金额必须随事件带出：core/payment/orchestrator 依赖 amountCents 区分部分退款（仅记录）
+    // 与全额退款（回收权益）。缺失会把部分退款误判成全额退款，提前扣回全部 VIP/积分。
+    return { providerRef: ref, ...orderNoField, status: 'refunded', amountCents: amountOf(resource), raw: resource };
   }
   return null;
 }
@@ -391,9 +393,16 @@ async function refund(order: PayOrder, cfg: PaypalCfg): Promise<{ ok: boolean; r
   const oj = (await o.json()) as { purchase_units?: { payments?: { captures?: { id?: string }[] } }[] };
   const capId = oj.purchase_units?.[0]?.payments?.captures?.[0]?.id ?? '';
   if (!capId) return { ok: false, reason: 'pay.refundNoTarget' };
+  // 通道侧幂等：PayPal-Request-Id 上限 36 字符，同订单重复退款由 PayPal 去重；
+  // 与 core/payment/orchestrator 的订单级在途占位互补，跨 isolate 重试不会二次退款。
+  const requestId = `refund-${order.orderNo}`.replace(/[^\x21-\x7E]/g, '_').slice(0, 36);
   const r = await fetch(`${base}/v2/payments/captures/${encodeURIComponent(capId)}/refund`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${access}`, 'Content-Type': 'application/json' },
+    headers: {
+      Authorization: `Bearer ${access}`,
+      'Content-Type': 'application/json',
+      'PayPal-Request-Id': requestId,
+    },
     body: '{}',
   });
   return r.ok ? { ok: true } : { ok: false, reason: 'pay.refundRejected' };

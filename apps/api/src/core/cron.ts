@@ -18,9 +18,29 @@ import { liftExpiredBans } from './ban';
 import { seoRebuildRenamed } from '../modules/seo/generate';
 import { attachObjectKeys } from '../modules/attach/core';
 import { setRuntime } from '../modules/shared';
+import { rateCounterGc } from './rate-limit';
+import { runWeeklyDigest } from '../modules/digest/runner';
+import { createApiT, t0, type ApiT } from './i18n';
+import { getEmailProvider } from './email';
 
 export const ONLINE_HOLD_TIME_DEFAULT = 300;
 const DAY = 86400;
+
+/**
+ * E3 阈值告警：错误率 / 慢查询此前只落 D1 供后台查看，线上异常无人主动知悉。
+ * 5 分钟窗口用"未捕获异常 > 20 / 慢查询 > 50"作为触发线；每日档用同比放宽的累计线兜底。
+ * 阈值集中在此，便于运维按站点体量调整；单窗口内同类告警只发一次（bbs_kv 去重）。
+ */
+export const ALERT_THRESHOLDS = {
+  unhandled_5m: 20,
+  slow_5m: 50,
+  unhandled_1d: 200,
+  slow_1d: 500,
+} as const;
+export type AlertWindow = '5m' | '1d';
+export const ALERT_WINDOW_SEC: Record<AlertWindow, number> = { '5m': 300, '1d': 86400 };
+/** 收件人上限：一次告警最多发 5 人，避免子请求/邮件额度被告警吃光 */
+const ALERT_MAX_RECIPIENTS = 5;
 /**
  * 单次 GC 最多处理的临时附件行数。
  * 每删一个对象 = 1 次 R2 调用 = 1 个子请求，免费层单次调用上限 50（BUDGET.CI_SUBREQUESTS_MAX 取 40 留余量），
@@ -42,9 +62,13 @@ interface CronDeps {
 interface CronFiveMinResult {
   sessExpiry: number;
   onlines: number;
+  /** E3 5 分钟阈值告警结果（失败时为 undefined，不影响主任务） */
+  alert?: AlertResult;
 }
 interface CronDailyResult {
   forumReset: boolean;
+  /** E3 每日阈值告警结果 */
+  alert?: AlertResult;
   /** 计数校准后的全站主题/回帖总数（写入 runtime） */
   calibrated: { threads: number; posts: number };
   /** 本次校准实际改写的行数（= 检出漂移量；正常为 0，非 0 说明增量维护出过偏差） */
@@ -66,6 +90,213 @@ async function onlineHoldTime(db: D1b): Promise<number> {
   }
 }
 
+/* ---------------------------------- E3 阈值告警 ---------------------------------- */
+
+/** Worker Secret / 环境变量（不写明文进 wrangler.toml，由 `wrangler secret put` 注入） */
+function alertSecret(env: Env | undefined, name: string): string {
+  return String((env as unknown as Record<string, string | undefined> | undefined)?.[name] ?? '').trim();
+}
+
+/** 告警收件人：ALERT_EMAIL_TO（逗号/分号分隔）；未配置返回空数组 */
+export function alertRecipients(env: Env | undefined): string[] {
+  return alertSecret(env, 'ALERT_EMAIL_TO')
+    .split(/[,;]/)
+    .map((s) => s.trim())
+    .filter((s) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s))
+    .slice(0, ALERT_MAX_RECIPIENTS);
+}
+
+/** Cloudflare Notifications webhook：仅接受 https，未配置返回空串 */
+export function alertWebhookUrl(env: Env | undefined): string {
+  const url = alertSecret(env, 'ALERT_WEBHOOK_URL');
+  return /^https:\/\//i.test(url) ? url : '';
+}
+
+/** 去重键：同一 (类别, 窗口) 在一个自然窗口内只告警一次 */
+export function alertDedupKey(kind: string, window: AlertWindow, now: number): string {
+  return `alert:sent:${kind}:${window}:${Math.floor(now / ALERT_WINDOW_SEC[window])}`;
+}
+
+export interface AlertMetrics {
+  window: AlertWindow;
+  /** 窗口内 unhandled 错误累计数 */
+  unhandled: number;
+  /** 窗口内慢查询条数 */
+  slow: number;
+}
+
+/** 真实 D1 聚合：错误表按分钟桶累加，慢查询表按秒级 create_date 计数 */
+export async function collectAlertMetrics(db: D1b, window: AlertWindow, now: number): Promise<AlertMetrics> {
+  const sec = ALERT_WINDOW_SEC[window];
+  const [err, slow] = await Promise.all([
+    db
+      .prepare<{ n: number }>(
+        "SELECT COALESCE(SUM(cnt), 0) AS n FROM bbs_backend_error WHERE kind = 'unhandled' AND bucket >= ?",
+      )
+      .bind(Math.floor((now - sec) / 60))
+      .first<{ n: number }>(),
+    db
+      .prepare<{ n: number }>('SELECT COUNT(*) AS n FROM bbs_slow_query WHERE create_date >= ?')
+      .bind(now - sec)
+      .first<{ n: number }>(),
+  ]);
+  return { window, unhandled: Number(err?.n ?? 0), slow: Number(slow?.n ?? 0) };
+}
+
+export interface AlertBreach {
+  kind: 'unhandled' | 'slow';
+  value: number;
+  threshold: number;
+}
+
+/** 纯判定：超过阈值（严格大于）才告警，便于单测覆盖边界 */
+export function evaluateAlertBreaches(m: AlertMetrics): AlertBreach[] {
+  const out: AlertBreach[] = [];
+  const unhandledThreshold = ALERT_THRESHOLDS[`unhandled_${m.window}`];
+  const slowThreshold = ALERT_THRESHOLDS[`slow_${m.window}`];
+  if (m.unhandled > unhandledThreshold) out.push({ kind: 'unhandled', value: m.unhandled, threshold: unhandledThreshold });
+  if (m.slow > slowThreshold) out.push({ kind: 'slow', value: m.slow, threshold: slowThreshold });
+  return out;
+}
+
+export interface AlertResult {
+  window: AlertWindow;
+  metrics: AlertMetrics;
+  breaches: AlertBreach[];
+  /** 实际投递通道；kv-only 表示未配置外发通道，只落 KV（绝不假称已发邮件） */
+  channel: 'none' | 'deduped' | 'email' | 'webhook' | 'kv-only';
+  /** 成功投递的份数（邮件按收件人计，webhook 计 1） */
+  sent: number;
+}
+
+function alertText(m: AlertMetrics, breaches: AlertBreach[], t: ApiT = t0): { subject: string; text: string } {
+  const label = t(m.window === '5m' ? 'alert.window5m' : 'alert.windowDaily');
+  const detail = breaches
+    .map((b) =>
+      t('alert.detailLine', {
+        kind: t(b.kind === 'unhandled' ? 'alert.kind.unhandled' : 'alert.kind.slow'),
+        value: b.value,
+        threshold: b.threshold,
+      }),
+    )
+    .join('\n');
+  return {
+    subject: t('alert.subject', { label }),
+    text: t('alert.body', { label, detail, time: new Date().toISOString() }),
+  };
+}
+
+/**
+ * 聚合 + 去重 + 投递，全程 fail-soft：任何一步异常都只记日志，绝不影响 cron 其它任务。
+ * 投递优先级：邮件通道（项目已有 HTTP 账号池）→ Cloudflare Notifications webhook → 仅落 KV。
+ */
+export async function checkAndSendAlerts(deps: CronDeps, window: AlertWindow): Promise<AlertResult> {
+  const { db, cache, env, now } = deps;
+  const metrics = await collectAlertMetrics(db, window, now);
+  const breaches = evaluateAlertBreaches(metrics);
+  if (!breaches.length) return { window, metrics, breaches, channel: 'none', sent: 0 };
+
+  // 原子去重：INSERT OR IGNORE 命中已有窗口行时 changes=0，跳过重复告警。
+  // D1 抖动时宁可多报一次也不漏报（claimed 置 true）。
+  const fresh: AlertBreach[] = [];
+  for (const b of breaches) {
+    try {
+      const r = await db
+        .prepare('INSERT OR IGNORE INTO bbs_kv (k,v,expiry) VALUES (?,?,0)')
+        .bind(alertDedupKey(b.kind, window, now), String(now))
+        .run();
+      if (Number(r.meta?.changes ?? 0) > 0) fresh.push(b);
+    } catch (err) {
+      console.warn('[cron:alert] dedup write failed:', err instanceof Error ? err.message : err);
+      fresh.push(b);
+    }
+  }
+  if (!fresh.length) return { window, metrics, breaches, channel: 'deduped', sent: 0 };
+
+  const { subject, text } = alertText(metrics, fresh);
+  // 告警标记也落 KV：即使外发通道不可用，运营仍可在 KV / 后台查看最近一次告警。
+  try {
+    const record = {
+      at: now,
+      window,
+      metrics,
+      breaches: fresh,
+      channel: 'pending',
+      subject,
+      text,
+    };
+    await db
+      .prepare('REPLACE INTO bbs_kv (k,v,expiry) VALUES (?,?,0)')
+      .bind(`alert:last:${window}`, JSON.stringify(record))
+      .run();
+  } catch (err) {
+    console.warn('[cron:alert] KV record failed:', err instanceof Error ? err.message : err);
+  }
+
+  let channel: AlertResult['channel'] = 'kv-only';
+  let sent = 0;
+  const recipients = alertRecipients(env);
+  if (env && recipients.length) {
+    try {
+      const provider = await getEmailProvider(env, db, cache);
+      if (provider) {
+        for (const to of recipients) {
+          try {
+            if (await provider.send(to, subject, text)) sent++;
+          } catch (err) {
+            console.warn('[cron:alert] email send failed:', err instanceof Error ? err.message : err);
+          }
+        }
+        if (sent) channel = 'email';
+      }
+    } catch (err) {
+      console.warn('[cron:alert] email provider failed:', err instanceof Error ? err.message : err);
+    }
+  }
+  if (!sent && alertWebhookUrl(env)) {
+    try {
+      const res = await fetch(alertWebhookUrl(env), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: `${subject}\n${text}`, subject, metrics, breaches: fresh }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.ok) {
+        channel = 'webhook';
+        sent = 1;
+      } else {
+        console.warn(`[cron:alert] webhook HTTP ${res.status}`);
+      }
+    } catch (err) {
+      console.warn('[cron:alert] webhook failed:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  if (channel === 'kv-only') {
+    console.warn('[cron:alert] no mail account/webhook configured; alert only persisted to bbs_kv (no external delivery)');
+  }
+  // 回填实际投递通道（首次 KV 写入时还是 pending）
+  try {
+    const row = await db
+      .prepare<{ v: string }>('SELECT v FROM bbs_kv WHERE k = ?')
+      .bind(`alert:last:${window}`)
+      .first<{ v: string }>();
+    if (row?.v) {
+      const rec = JSON.parse(row.v) as Record<string, unknown>;
+      rec.channel = channel;
+      rec.sent = sent;
+      await db
+        .prepare('REPLACE INTO bbs_kv (k,v,expiry) VALUES (?,?,0)')
+        .bind(`alert:last:${window}`, JSON.stringify(rec))
+        .run();
+    }
+  } catch (err) {
+    console.warn('[cron:alert] KV channel update failed:', err instanceof Error ? err.message : err);
+  }
+
+  return { window, metrics, breaches, channel, sent };
+}
+
 export async function cronFiveMin(deps: CronDeps): Promise<CronFiveMinResult> {
   const { db, now } = deps;
   const hold = await onlineHoldTime(db);
@@ -77,7 +308,14 @@ export async function cronFiveMin(deps: CronDeps): Promise<CronFiveMinResult> {
   const onlines = Math.max(1, Number(cnt?.c ?? 0));
   // 只覆盖 onlines 键：原实现先读整对象再写回，会把并发发帖刚累加的 posts/threads 抹掉
   await setRuntime(deps, { onlines });
-  return { sessExpiry, onlines };
+  // E3：5 分钟窗口阈值告警。内部全程 fail-soft，异常只记日志，不影响 GC / 在线数刷新。
+  let alert: AlertResult | undefined;
+  try {
+    alert = await checkAndSendAlerts(deps, '5m');
+  } catch (err) {
+    console.warn('[cron:5min] alert check failed:', err instanceof Error ? err.message : err);
+  }
+  return { sessExpiry, onlines, alert };
 }
 
 export interface CalibrateResult {
@@ -191,6 +429,13 @@ export async function cronDaily(deps: CronDeps): Promise<CronDailyResult> {
     console.warn('[cron:daily] email-code-gc failed:', err instanceof Error ? err.message : err);
   }
 
+  // E3：每日累计阈值告警（5 分钟档之外的兜底），同样 fail-soft + 按日去重。
+  try {
+    res.alert = await checkAndSendAlerts(deps, '1d');
+  } catch (err) {
+    console.warn('[cron:daily] alert check failed:', err instanceof Error ? err.message : err);
+  }
+
   return res;
 }
 
@@ -285,15 +530,26 @@ export async function handleScheduled(
   switch (controller.cron) {
     case CRON_5MIN: {
       const r = await cronFiveMin(deps);
-      console.log(`[cron:5min] sess_gc<=${r.sessExpiry} onlines=${r.onlines}`);
+      console.log(
+        `[cron:5min] sess_gc<=${r.sessExpiry} onlines=${r.onlines} alert=${r.alert?.channel ?? 'none'}/${r.alert?.breaches.length ?? 0}`,
+      );
       break;
     }
     case CRON_DAILY: {
       const r = await cronDaily(deps);
       console.log(
-        `[cron:daily] forum_reset=${r.forumReset} calibrated_threads=${r.calibrated.threads} calibrated_posts=${r.calibrated.posts} drift_rows=${r.driftRows} cache_gc=${r.cacheGc} email_code_gc=${r.emailCodeGc ?? 0}`,
+        `[cron:daily] forum_reset=${r.forumReset} calibrated_threads=${r.calibrated.threads} calibrated_posts=${r.calibrated.posts} drift_rows=${r.driftRows} cache_gc=${r.cacheGc} email_code_gc=${r.emailCodeGc ?? 0} alert=${r.alert?.channel ?? 'none'}/${r.alert?.breaches.length ?? 0}`,
       );
       await dispatchPluginCrons(CRON_DAILY, deps, waitUntil);
+      // C3 邮件周报：仅周一触发（UTC getDay()=1），内部有 6 天水位去重 + 全局开关，失败不影响其它档。
+      if (deps.env && new Date(deps.now * 1000).getUTCDay() === 1) {
+        try {
+          const sent = await runWeeklyDigest({ ...deps, env: deps.env, t: createApiT('zh-cn') });
+          if (sent) console.log(`[cron:digest] sent=${sent}`);
+        } catch (err) {
+          console.warn('[cron:digest] failed:', err instanceof Error ? err.message : err);
+        }
+      }
       break;
     }
     case CRON_HOURLY: {
@@ -342,6 +598,13 @@ export async function handleScheduled(
         if (removed) console.log(`[cron:attach-gc] removed=${removed}`);
       } catch (err) {
         console.warn('[cron:attach-gc] failed:', err instanceof Error ? err.message : err);
+      }
+      // A2 原子频控计数 GC：只保留最近 5 个分钟桶，防 bbs_rate_counter 无界增长。
+      try {
+        const removed = await rateCounterGc(db, deps.now);
+        if (removed) console.log(`[cron:rate-counter-gc] removed=${removed}`);
+      } catch (err) {
+        console.warn('[cron:rate-counter-gc] failed:', err instanceof Error ? err.message : err);
       }
       // 改名 SEO 重建（§20.2 C 档）：消费 seo:rename-pending 队列，每轮 10 tid（子请求预算内），
       // 重生成烧录了旧楼主名的 seo/{tid}.html；普通作者一天内完成，极端大作者多天消化。

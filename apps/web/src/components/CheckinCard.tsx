@@ -42,6 +42,8 @@ interface CheckinStatus {
   rewards?: { exp: number; gold: number; rmb: number; vipDays: number };
   checked?: boolean;
   days?: number;
+  /** 连续签到天数（今日未签则从昨天起算，后端 checkinStatus 返回） */
+  streak?: number;
   /** 今天在本周格子中的下标（0=周一 … 6=周日，与 week 同序） */
   todayIndex?: number;
   /** 本周七天签到标记（周一起算，与 todayIndex 同序） */
@@ -83,7 +85,8 @@ const WEEK_ROWS: readonly (readonly WeekdayKey[])[] = [
   [WEEKDAY_KEYS[4], WEEKDAY_KEYS[5], WEEKDAY_KEYS[6]],
 ];
 
-export function CheckinCard() {
+/** 紧凑模式：移动端首页主列入口，只保留卡头（标题/统计/签到按钮），隐藏周格子以节省首屏高度 */
+export function CheckinCard({ compact = false }: { compact?: boolean }) {
   const t = useT();
   const qc = useQueryClient();
   const ext = useAuth((s) => s.ext);
@@ -118,6 +121,7 @@ export function CheckinCard() {
   if (q.data?.enabled === false) return null;
   const checked = q.data?.checked === true;
   const days = q.data?.days ?? 0;
+  const streak = q.data?.streak ?? 0;
   const todayCount = q.data?.todayCount;
   /** 本周格子（接口 UTC 周口径；未登录/未加载时为空态，仅今天高亮） */
   const todayIndex = q.data?.todayIndex;
@@ -150,6 +154,9 @@ export function CheckinCard() {
             !q.isError && <Skeleton className="mt-1.5 h-3 w-24" />
           )}
           {me && <p className="mt-0.5 text-xs text-lt-grey">{t('checkin_days', { days })}</p>}
+          {me && streak > 0 && (
+            <p className="mt-0.5 text-xs font-medium text-brand">{t('checkin_streak', { n: streak })}</p>
+          )}
         </div>
         {me ? (
           <button
@@ -175,43 +182,44 @@ export function CheckinCard() {
           </button>
         )}
       </div>
-      {/* 本周七天格子：周一~周四一行 4 格，周五~周日一行 3 格（等宽 → 更宽）；今天蓝框高亮，已签到打勾 */}
-      {todayIndex != null ? (
-        <div className="px-4 pb-3 pt-3">
-          {WEEK_ROWS.map((row, r) => (
-            <div key={r} className={cx('flex gap-2', r > 0 && 'mt-2')}>
-              {row.map((key) => {
-                const i = WEEKDAY_KEYS.indexOf(key);
-                const signed = week[i] === true;
-                const isToday = i === todayIndex;
-                return (
-                  <div
-                    key={key}
-                    className={cx(
-                      'flex min-h-[68px] flex-1 flex-col items-center justify-center gap-1.5 rounded-[10px] border',
-                      isToday ? 'border-brand bg-card' : 'border-transparent bg-lt-aid',
-                    )}
-                  >
-                    <span className={cx('text-xs', isToday ? 'text-brand' : 'text-lt-grey')}>{t(key)}</span>
-                    <Icon name={signed ? 'check' : 'close'} strokeWidth={2.5} className={cx('size-5', signed || isToday ? 'text-brand' : 'text-zh-pill')} />
-                  </div>
-                );
-              })}
-            </div>
-          ))}
-        </div>
-      ) : (
-        /* 七天格子骨架：与真实格子同高（68px），数据到达时卡片不跳高 */
-        <div className="px-4 pb-3 pt-3" aria-hidden="true">
-          {WEEK_ROWS.map((row, r) => (
-            <div key={r} className={cx('flex gap-2', r > 0 && 'mt-2')}>
-              {row.map((key) => (
-                <Skeleton key={key} className="min-h-[68px] flex-1" radius="rounded-[10px]" />
-              ))}
-            </div>
-          ))}
-        </div>
-      )}
+      {/* 本周七天格子：周一~周四一行 4 格，周五~周日一行 3 格（等宽 → 更宽）；今天蓝框高亮，已签到打勾。紧凑模式下隐藏 */}
+      {!compact &&
+        (todayIndex != null ? (
+          <div className="px-4 pb-3 pt-3">
+            {WEEK_ROWS.map((row, r) => (
+              <div key={r} className={cx('flex gap-2', r > 0 && 'mt-2')}>
+                {row.map((key) => {
+                  const i = WEEKDAY_KEYS.indexOf(key);
+                  const signed = week[i] === true;
+                  const isToday = i === todayIndex;
+                  return (
+                    <div
+                      key={key}
+                      className={cx(
+                        'flex min-h-[68px] flex-1 flex-col items-center justify-center gap-1.5 rounded-[10px] border',
+                        isToday ? 'border-brand bg-card' : 'border-transparent bg-lt-aid',
+                      )}
+                    >
+                      <span className={cx('text-xs', isToday ? 'text-brand' : 'text-lt-grey')}>{t(key)}</span>
+                      <Icon name={signed ? 'check' : 'close'} strokeWidth={2.5} className={cx('size-5', signed || isToday ? 'text-brand' : 'text-zh-pill')} />
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        ) : (
+          /* 七天格子骨架：与真实格子同高（68px），数据到达时卡片不跳高 */
+          <div className="px-4 pb-3 pt-3" aria-hidden="true">
+            {WEEK_ROWS.map((row, r) => (
+              <div key={r} className={cx('flex gap-2', r > 0 && 'mt-2')}>
+                {row.map((key) => (
+                  <Skeleton key={key} className="min-h-[68px] flex-1" radius="rounded-[10px]" />
+                ))}
+              </div>
+            ))}
+          </div>
+        ))}
       {flash && <p className={cx('px-4 pb-3 text-xs', flash.tone === 'ok' ? 'text-success' : 'text-destructive')}>{flash.text}</p>}
     </SidePanel>
   );

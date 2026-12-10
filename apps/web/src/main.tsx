@@ -5,6 +5,8 @@ import { BrowserRouter } from 'react-router';
 import { loadLocaleBundle } from '@freeidx/shared/i18n/bundles';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { Telemetry } from './components/Telemetry';
+import { PwaInstallBanner } from './components/PwaInstallBanner';
 import { I18nProvider, initialLocale } from './lib/i18n';
 import { queryClient } from './lib/query-client';
 import { getRankThreads, getRankUsers } from './lib/api';
@@ -14,6 +16,9 @@ import { resolveActiveTheme } from './lib/theme/active';
 import { pageNameOfPath } from './lib/theme/page-of-path';
 import { reloadForNewAssets } from './lib/chunk-reload';
 import { installThreadPrefetch } from './lib/prefetch-thread';
+import { installNavPrefetch } from './lib/prefetch-nav';
+import { installUiWatchdog } from './lib/ui-watchdog';
+import { installCodeBlocks } from './lib/code-block';
 import './styles/globals.css';
 
 /* 主题彩蛋：控制台版权输出（配色 #409EFF / #f2f3f5） */
@@ -43,6 +48,18 @@ window.addEventListener('vite:preloadError', (e) => {
 void useAuth.getState().load();
 
 /**
+ * UI 自检守望（模块求值期即启动）：面包屑 + 长任务 + SW 独立线程心跳。
+ * 主线程真被占满时页面自身无法上报，由 SW 代报；全链路 fail-soft。
+ */
+installUiWatchdog();
+
+/**
+ * 正文代码块增强（A2）：语法高亮 + 一键复制。模块求值期装一次全局 MutationObserver，
+ * 覆盖所有正文渲染点与异步回填；纯 DOM 层，不碰编辑器互转与写时定稿。
+ */
+installCodeBlocks();
+
+/**
  * 右栏排行预取（性能项）：首页右栏的「总排行 / 新会员」是两份与 bootstrap 完全独立的数据，
  * 原本要等 Page chunk 下载 → 渲染到 HomePage 才由 useQuery 发出，等于比 bootstrap 晚一整段
  * chunk 时间。这里在模块求值期就与 bootstrap 并行发出，命中后 useQuery 直接取缓存（key 与
@@ -59,6 +76,8 @@ if (/^\/(?:page\/\d+)?$/.test(window.location.pathname)) {
  * 点击时数据已在 react-query 里，省掉整段跨洋 RTT。容量/弱网/失败清理等边界见 lib/prefetch-thread.ts。
  */
 installThreadPrefetch();
+/** 性能项 C2：用户主页 / 合集详情的悬停预取，边界口径同帖子预取 */
+installNavPrefetch();
 
 /**
  * 首屏预载：语言包（词典按需加载）与启用主题（外观层）并行取回后再挂载，
@@ -87,9 +106,11 @@ void (async () => {
         <BrowserRouter>
           <I18nProvider>
             <ThemeProvider theme={theme}>
-              <ErrorBoundary>
-                <App />
-              </ErrorBoundary>
+            <ErrorBoundary>
+              <Telemetry />
+              <PwaInstallBanner />
+              <App />
+            </ErrorBoundary>
             </ThemeProvider>
           </I18nProvider>
         </BrowserRouter>

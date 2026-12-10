@@ -189,6 +189,8 @@ export function BalanceCard() {
   const [exp, setExp] = useState('');
   const [golds, setGolds] = useState('');
   const [rmbs, setRmbs] = useState('');
+  /** 打开表单时的服务端快照：只提交真正编辑过的列，后端用其做 CAS 期望值 */
+  const [base, setBase] = useState({ exp: 0, golds: 0, rmbs: 0 });
   const q = useQuery({
     queryKey: ['point-balance', lookup],
     queryFn: () => getPointBalance(lookup),
@@ -199,12 +201,25 @@ export function BalanceCard() {
     setExp(String(d.exp));
     setGolds(String(d.golds));
     setRmbs(String(d.rmbs));
+    setBase({ exp: d.exp, golds: d.golds, rmbs: d.rmbs });
   });
 
-  const save = useAdminAction(() => putPointBalance({ username: lookup, exp: Number(exp) || 0, golds: Number(golds) || 0, rmbs: Number(rmbs) || 0 }), {
-    ok: t('point_balance_saved_tip', '余额已按绝对值覆盖（经验差额会记一条「管理员调整」流水）'),
-    invalidate: [['point-balance'], ['point-users'], ['point-logs']],
-  });
+  const save = useAdminAction(
+    () =>
+      putPointBalance({
+        username: lookup,
+        exp: Number(exp) || 0,
+        golds: Number(golds) || 0,
+        rmbs: Number(rmbs) || 0,
+        baseCredits: base.exp,
+        baseGolds: base.golds,
+        baseRmbs: base.rmbs,
+      }),
+    {
+      ok: t('point_balance_saved_tip', '余额已更新（仅提交编辑过的币种；经验差额记一条「管理员调整」流水）'),
+      invalidate: [['point-balance'], ['point-users'], ['point-logs']],
+    },
+  );
 
   return (
     <Card title={t('point_balance_card', '按用户名修改三币余额')}>

@@ -8,7 +8,7 @@
  */
 import { Node, mergeAttributes } from '@tiptap/react';
 import { Plugin } from '@tiptap/pm/state';
-import { isVideoEmbedSrc, toVideoEmbed } from '@freeidx/shared';
+import { isDirectVideoSrc, isVideoEmbedSrc, toVideoEmbed } from '@freeidx/shared';
 
 export interface VideoEmbedOptions {
   /** 右上角移除按钮的可访问名称（由宿主注入 t(...) 结果，避免与 i18n 脱钩） */
@@ -34,12 +34,14 @@ export const VideoEmbed = Node.create<VideoEmbedOptions>({
       src: { default: null },
       width: { default: DEFAULT_WIDTH },
       height: { default: DEFAULT_HEIGHT },
-      /** 播放器标题（iframe title，读屏用） */
+      /** 播放器标题（iframe title / video title，读屏用） */
       title: { default: null },
+      /** iframe=平台播放器；file=直链视频 <video>（v2.6.8） */
+      kind: { default: 'iframe' },
     };
   },
 
-  /* 重新载入已发布正文（编辑态 / 草稿恢复）时，把合规 iframe 还原成节点，避免内容被 schema 丢弃 */
+  /* 重新载入已发布正文（编辑态 / 草稿恢复）时，把合规 iframe/video 还原成节点，避免内容被 schema 丢弃 */
   parseHTML() {
     return [
       {
@@ -53,16 +55,41 @@ export const VideoEmbed = Node.create<VideoEmbedOptions>({
             width: Number(node.getAttribute('width') ?? 0) || DEFAULT_WIDTH,
             height: Number(node.getAttribute('height') ?? 0) || DEFAULT_HEIGHT,
             title: node.getAttribute('title'),
+            kind: 'iframe',
+          };
+        },
+      },
+      {
+        tag: 'video[src]',
+        getAttrs: (el) => {
+          const node = el as HTMLElement;
+          const src = node.getAttribute('src') ?? '';
+          if (!isDirectVideoSrc(src)) return false;
+          return {
+            src,
+            width: Number(node.getAttribute('width') ?? 0) || DEFAULT_WIDTH,
+            height: Number(node.getAttribute('height') ?? 0) || DEFAULT_HEIGHT,
+            title: node.getAttribute('title'),
+            kind: 'file',
           };
         },
       },
     ];
   },
 
-  renderHTML({ HTMLAttributes }) {
+  renderHTML({ node, HTMLAttributes }) {
+    const attrs = { ...HTMLAttributes };
+    const kind = (node.attrs.kind as string) ?? 'iframe';
+    delete attrs.kind;
+    if (kind === 'file') {
+      return [
+        'video',
+        mergeAttributes(attrs, { class: 'video-embed', controls: 'controls', preload: 'metadata' }),
+      ];
+    }
     return [
       'iframe',
-      mergeAttributes(HTMLAttributes, {
+      mergeAttributes(attrs, {
         class: 'video-embed',
         frameborder: '0',
         allowfullscreen: 'true',
@@ -78,20 +105,27 @@ export const VideoEmbed = Node.create<VideoEmbedOptions>({
       wrap.className = 'video-embed-wrap';
       wrap.contentEditable = 'false';
 
-      const frame = document.createElement('iframe');
-      frame.className = 'video-embed';
-      frame.setAttribute('frameborder', '0');
-      frame.setAttribute('allowfullscreen', 'true');
-      frame.setAttribute('loading', 'lazy');
+      // kind=file → 直链视频 <video controls>；否则平台播放器 <iframe>
+      const isFile = (node.attrs.kind as string) === 'file';
+      const media = document.createElement(isFile ? 'video' : 'iframe');
+      media.className = 'video-embed';
+      if (isFile) {
+        media.setAttribute('controls', 'controls');
+        media.setAttribute('preload', 'metadata');
+      } else {
+        media.setAttribute('frameborder', '0');
+        media.setAttribute('allowfullscreen', 'true');
+        media.setAttribute('loading', 'lazy');
+      }
 
       const sync = (attrs: Record<string, unknown>) => {
         const src = String(attrs.src ?? '');
-        if (frame.getAttribute('src') !== src) frame.setAttribute('src', src);
-        frame.setAttribute('width', String(attrs.width ?? DEFAULT_WIDTH));
-        frame.setAttribute('height', String(attrs.height ?? DEFAULT_HEIGHT));
+        if (media.getAttribute('src') !== src) media.setAttribute('src', src);
+        media.setAttribute('width', String(attrs.width ?? DEFAULT_WIDTH));
+        media.setAttribute('height', String(attrs.height ?? DEFAULT_HEIGHT));
         const title = attrs.title ? String(attrs.title) : '';
-        if (title) frame.setAttribute('title', title);
-        else frame.removeAttribute('title');
+        if (title) media.setAttribute('title', title);
+        else media.removeAttribute('title');
       };
       sync(node.attrs);
 
@@ -116,7 +150,7 @@ export const VideoEmbed = Node.create<VideoEmbedOptions>({
           .run();
       });
 
-      wrap.append(frame, remove);
+      wrap.append(media, remove);
 
       return {
         dom: wrap,

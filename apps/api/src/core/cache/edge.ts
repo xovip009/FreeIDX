@@ -33,6 +33,8 @@ import type { Env } from '../../types/env';
 import type { D1b } from '../db';
 import type { Cache } from './index';
 import { classifyUserAgent, type UaClass } from '../crawler';
+import { isHotlinkBlocked } from '../../modules/attach/core';
+import { noteEdge } from './edge-metrics';
 
 type Bucket = typeof caches.default;
 
@@ -43,38 +45,84 @@ type Bucket = typeof caches.default;
  * 独立存放，低频站点在 30s 窗口内往往等不到第二个请求，写的副本还没被读到就过期了。60s 的内容陈旧
  * 对论坛列表可接受（发帖后作者本人刷新会看到旧列表，属既有取舍），换来的是命中率与 TTL 近似线性增长。
  */
+/**
+ * 缓存分层（C4）：把 TTL 按「内容类型」归一为四档，避免每个端点各写一个裸数字、调档时漏改。
+ *  - volatile(30s)：用户态/资金/高频变更（bootstrap、搜索、订单相关、签到）；
+ *  - list(60s)：主题/版块列表，发帖后最多陈旧 1 分钟（既有口径不变）；
+ *  - detail(120s)：主题详情（既有口径不变）；
+ *  - static(600s)：全站同值且后台低频变更的静态数据（原 300s 档上调，减少游客回源）。
+ * 注意：上调 static 仅影响「匿名且全站同值」的端点；任何含用户态或资金语义的端点必须留 volatile。
+ */
+export type ContentTier = 'volatile' | 'list' | 'detail' | 'static';
+export const TIER_TTL: Readonly<Record<ContentTier, number>> = {
+  volatile: 30,
+  list: 60,
+  detail: 120,
+  static: 600,
+};
+
+/**
+ * B3 排行榜专用档：users 榜随积分/发帖实时变动但读多写少（600s），threads 榜日粒度（3600s）。
+ * 两者都比通用 static 更宽松，且已在生产验证命中率，故保留原值但改为具名常量，
+ * 避免调档时只改四档表却漏掉这两条裸数字。
+ */
+export const RANK_TTL: Readonly<{ users: number; threads: number }> = {
+  users: 600,
+  threads: 3600,
+};
+
 /** 匿名只读 API 的缓存白名单与 TTL（导出供测试断言「哪些接口必须被缓存、正则不互相抢占」） */
 export const API_TTL: ReadonlyArray<readonly [RegExp, number]> = [
-  [/^\/api\/bootstrap$/, 30],
-  [/^\/api\/threads$/, 60],
-  [/^\/api\/forums\/\d+\/threads$/, 60],
-  /* 版块简介多语言：发现页按需拉取（bootstrap 已不再背这 15KB gzip）。站点结构低频变更，300s 足够 */
-  [/^\/api\/forums\/briefs$/, 300],
-  [/^\/api\/users\/\d+\/(?:threads|posts)$/, 30],
-  [/^\/api\/threads\/\d+$/, 120],
-  [/^\/api\/users\/\d+$/, 60],
+  [/^\/api\/bootstrap$/, TIER_TTL.volatile],
+  [/^\/api\/threads$/, TIER_TTL.list],
+  [/^\/api\/forums\/\d+\/threads$/, TIER_TTL.list],
+  /* 版块简介多语言：发现页按需拉取（bootstrap 已不再背这 15KB gzip）。站点结构低频变更，class=static */
+  [/^\/api\/forums\/briefs$/, TIER_TTL.static],
+  /* C1 标签聚合：全站低频标签统计，按可读版块过滤；前台聚合页每次进入都会请求，class=static */
+  [/^\/api\/tags$/, TIER_TTL.static],
+  [/^\/api\/users\/\d+\/(?:threads|posts)$/, TIER_TTL.volatile],
+  [/^\/api\/threads\/\d+$/, TIER_TTL.detail],
+  [/^\/api\/users\/\d+$/, TIER_TTL.list],
   /* 右栏/聚合类匿名只读端点：游客每次 PV 都会真打 Worker + D1，扩容前完全没吃到边缘缓存。
    * 全部以 `$` 锚定，避免 /api/threads/\d+ 与 /api/threads/hot-favorites、/:tid/hot-posts 互相抢占；
    * 付费/写侧（/api/threads/:tid/paylist、/api/orders、/api/my/*）必须仍然不在列。 */
-  [/^\/api\/online$/, 30],
-  [/^\/api\/posts\/latest$/, 30],
-  [/^\/api\/rank\/users$/, 600],
-  [/^\/api\/rank\/threads$/, 3600],
-  [/^\/api\/rank\/forum$/, 300],
-  [/^\/api\/rank\/list$/, 300],
-  [/^\/api\/threads\/hot-favorites$/, 300],
-  [/^\/api\/threads\/\d+\/hot-posts$/, 60],
-  [/^\/api\/insert-codes$/, 60],
-  [/^\/api\/quick-reply-message$/, 300],
+  /* A2：/api/online 只对**游客**副本参与缓存。管理员（gid 1/2）的响应体带他人 ip_fmt + 完整 url，
+   * 属个人隐私，绝不能被 PUBLIC_READONLY 放行给登录轨读写共享键；故仍留 API_TTL（匿名人数副本），
+   * 但从 PUBLIC_READONLY 中移除，登录请求一律绕过边缘缓存。 */
+  [/^\/api\/online$/, TIER_TTL.volatile],
+  [/^\/api\/posts\/latest$/, TIER_TTL.volatile],
+  [/^\/api\/rank\/users$/, RANK_TTL.users],
+  [/^\/api\/rank\/threads$/, RANK_TTL.threads],
+  [/^\/api\/rank\/forum$/, TIER_TTL.static],
+  /* C2：/api/rank/list 契约是「实时查询无缓存」（modules/rank/routes.ts），移出 API_TTL。
+   * 其余排行端点仍是站点级聚合慢变数据，保留原 TTL。 */
+
+  [/^\/api\/threads\/hot-favorites$/, TIER_TTL.static],
+  [/^\/api\/threads\/\d+\/hot-posts$/, TIER_TTL.list],
+  [/^\/api\/insert-codes$/, TIER_TTL.list],
+  [/^\/api\/quick-reply-message$/, TIER_TTL.static],
   /* 价格/通道是资金相关的高变更数据：后台改价、下架计划、停用通道后无法全网络主动 purge，
    * 600s 边缘副本会让游客按旧价下单（placeOrder 实时读库按新价扣款）或落到已停用通道。
    * 与 /api/forums/:fid/threads 同档 30s，把不一致窗口压到可控范围。 */
-  [/^\/api\/vip\/plans$/, 30],
-  [/^\/api\/payment-providers$/, 30],
-  [/^\/api\/checkin$/, 30],
+  [/^\/api\/vip\/plans$/, TIER_TTL.volatile],
+  [/^\/api\/payment-providers$/, TIER_TTL.volatile],
+  [/^\/api\/checkin$/, TIER_TTL.volatile],
   /* 相关帖子（related 插件）：游客可判定（仅 ok=1 + 可读版块），与 hot-posts 同档 60s；
    * 插件启停/配置变更最多 60s 内跟上，与详情页 60s 副本同一陈旧窗口。 */
-  [/^\/api\/related-threads$/, 60],
+  [/^\/api\/related-threads$/, TIER_TTL.list],
+  /* P1 高频公共只读端点（v2.7.0）：游客每次访问都真打 Worker + D1，未吃到边缘缓存。
+   * 全部 `$` 锚定，与既有 /api/users/\d+$、/api/threads/\d+$、/api/posts/latest$ 互不抢占；
+   * 响应按用户组可读版块过滤，属「登录态可不同」→ 只入 API_TTL（游客副本），
+   * 不加 PUBLIC_READONLY（带 sid/at/admin_at 的登录请求由 isCacheEligible 绕开、走实时），
+   * 不存在游客副本泄漏给登录态。 */
+  [/^\/api\/search$/, TIER_TTL.volatile],
+  [/^\/api\/posts\/\d+\/replies$/, TIER_TTL.volatile],
+  [/^\/api\/threads\/\d+\/favoriters$/, TIER_TTL.volatile],
+  [/^\/api\/users\/\d+\/following$/, TIER_TTL.volatile],
+  [/^\/api\/users\/\d+\/followers$/, TIER_TTL.volatile],
+  /* 站点级低频数据：首页系统公告、当前启用主题 id —— 全站同值，变更由后台低频驱动，class=static */
+  [/^\/api\/announcements$/, TIER_TTL.static],
+  [/^\/api\/theme\/active$/, TIER_TTL.static],
 ];
 
 /** 爬虫预渲染 HTML 的 TTL（与 §16.1 R2 产物同步，1h） */
@@ -198,7 +246,7 @@ function cachedCopy(res: Response, ttl: number | undefined, keepCacheControl = f
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-type Waiter = { waitUntil?: (p: Promise<unknown>) => void };
+export type Waiter = { waitUntil?: (p: Promise<unknown>) => void };
 
 function wait(promise: Promise<unknown>, ctx: Waiter | undefined): void {
   const job = promise.catch(() => undefined); // 缓存写失败（超限/不可缓存）不得拖垮响应
@@ -221,8 +269,12 @@ export function maybeCtx(c: unknown): Waiter | undefined {
 /**
  * 「与访问者无关」的只读端点白名单：即使请求携带登录轨 Cookie 也允许命中/回填边缘缓存。
  *
- * 依据：这些响应体里没有任何按 uid/gid 定制的字段（排行榜只有 tid/subject 或 uid/username/avatar；
- * 注入位/快捷回复是站点级配置；在线数是一个数字），游客副本与登录副本逐字节等价。
+ * 依据：这些响应体里没有任何按 uid/gid 定制的字段（用户榜只有 uid/username/avatar；
+ * 注入位/快捷回复是站点级配置），游客副本与登录副本逐字节等价。
+ * 主题榜/版块热门已不在本档：其结果按游客可见版块过滤，权限变更后副本语义随之变化。
+ * A2：/api/online 曾在本档，理由是「在线数是一个数字」——但列表路径对 gid 1/2 会下发
+ * 他人 ip_fmt 与完整 url（modules/my/routes.ts），登录态副本一旦写进共享键，游客即可命中
+ * 管理员副本。故移出本档：登录请求（含 sid/at/admin_at）一律绕过，匿名副本仍由 API_TTL 提供。
  *
  * 为什么必须单独开一档：PERSONAL_COOKIE 是「响应可能按用户定制」的保守近似，代价是**登录用户
  * （含站长）每一次刷新都要冷穿透整条链路**——首页右栏的排行卡各有 1 次 Worker 调用 + 1 次
@@ -233,10 +285,9 @@ export function maybeCtx(c: unknown): Waiter | undefined {
  * 它们的结果随 viewer 的 gid 变化，置入本白名单会让登录用户看到游客副本（漏内容）。
  */
 const PUBLIC_READONLY: ReadonlyArray<RegExp> = [
-  /^\/api\/rank\/(?:threads|users|forum)$/,
+  /^\/api\/rank\/users$/,
   /^\/api\/insert-codes$/,
   /^\/api\/quick-reply-message$/,
-  /^\/api\/online$/,
 ];
 
 /**
@@ -349,6 +400,10 @@ export function edgeCache() {
       const filePrefix = FILES_PUBLIC.some((re) => re.test(c.req.path));
       /* 二进制类（R2 直链图片 + 附件预览）与 JSON 接口的处理差异见 BINARY_PUBLIC 注释 */
       const binary = filePrefix || BINARY_PUBLIC.some((re) => re.test(c.req.path));
+      /* B2 防盗链必须在缓存层之前判定：FILES_PUBLIC 副本按 URL 共享、键不含 Referer，
+       * 若让跨站请求命中 HIT 就会绕过 filesProxy 的拒答。这里对跨站 Referer 直接放行到下游
+       * （不读、不写缓存），由 filesProxy 统一返回 403。无 Referer 的直访/爬虫不受影响。 */
+      if (filePrefix && isHotlinkBlocked(c.req.url, raw.headers.get('referer'), c.env.SITE_URL)) return next();
       const ttl = API_TTL.find(([re]) => re.test(c.req.path))?.[1];
       if (!ttl && !binary) return next();
       const attachPreview = ATTACH_PREVIEW.test(c.req.path);
@@ -377,6 +432,8 @@ export function edgeCache() {
       const key = keyRequest(raw.url, ua, lang);
       const hit = await b.match(key);
       if (hit) {
+        /* B4 命中率打点：内存聚合，达标才批量写 D1（不在 HIT 路径同步查库/写库） */
+        noteEdge(c.req.path, 'HIT', c.get('db'), maybeCtx(c));
         const out = withState(hit, 'HIT');
         /* 缓存副本上的 max-age 只为让 Cloudflare 判定可缓存与 Edge TTL，不能随 HIT 下发给浏览器：
          * HTTP 缓存键不含 Cookie，游客在 30s 窗口内登录后重新拉 /api/bootstrap 会被浏览器喂回
@@ -402,6 +459,7 @@ export function edgeCache() {
       if (swrWindow !== undefined && !isRevalidate) {
         const staleHit = await b.match(keyRequest(raw.url, ua, lang, 'stale'));
         if (staleHit) {
+          noteEdge(c.req.path, 'HIT-STALE', c.get('db'), maybeCtx(c));
           const out = withState(staleHit, 'HIT-STALE');
           out.headers.delete('cache-control');
           revalidate(c, raw, keyUrl(raw.url, ua, lang));
@@ -416,6 +474,8 @@ export function edgeCache() {
       }
 
       await next();
+      /* B4：走到这里即边缘缓存未命中（回源）。含不可缓存响应——它们同样是 miss，计入分母 */
+      noteEdge(c.req.path, 'MISS', c.get('db'), maybeCtx(c));
       const res = c.res;
       if (!storeEligible(res)) return;
       /* 附件预览：登录轨请求只读不写。公开件本身与身份无关，但「当前用户看得到」不等于
@@ -467,6 +527,9 @@ function isShellPath(path: string): boolean {
   if (path === '/api' || path.startsWith('/api/')) return false;
   if (path === '/files' || path.startsWith('/files/')) return false;
   if (path === '/mcp' || path.startsWith('/mcp/')) return false;
+  // P3 健康检查（v2.6.10 修复）：/healthz 是探针接口，必须走 handler 返回 JSON，
+  // 不能当壳页被 shellCache 命中缓存（此前探针拿到 SPA HTML，依赖状态被短路）。
+  if (path === '/healthz') return false;
   return !/\/[^/]*\.[^/.]+$/.test(path);
 }
 
@@ -476,8 +539,12 @@ function isShellPath(path: string): boolean {
  * 所以深链之间可以共用一份副本（键里也不需要语言维度 —— 站点语言只有一种）。
  * `/__fi/spa-shell` 是纯键名，不对应任何真实资源，永远不会被请求。
  */
-function shellKeyRequest(origin: string): Request {
-  return new Request(`${origin}/__fi/spa-shell`, { method: 'GET' });
+function shellKeyRequest(origin: string, path = ''): Request {
+  /* B 首图预载：主题详情页的壳要带 per-tid 的 <link rel=preload>，无法再与全站共用单副本。
+   * 只对 /thread/{tid} 与 /thread/{tid}/p/{n} 分键（同一主题的首图相同，归到同一变体）；
+   * 其余路径仍用原键，命中率与改动前完全一致。 */
+  const m = /^\/thread\/(\d+)(?:\/p\/\d+)?\/?$/.exec(path);
+  return new Request(`${origin}/__fi/spa-shell${m ? `/thread-${m[1]}` : ''}`, { method: 'GET' });
 }
 
 /**
@@ -498,10 +565,12 @@ export function shellCache() {
       const b = bucket();
       if (!b) return next();
 
-      const key = shellKeyRequest(new URL(c.req.url).origin);
+      const reqUrl = new URL(c.req.url);
+      const key = shellKeyRequest(reqUrl.origin, reqUrl.pathname);
       if (!ADMIN_TRACK.test(c.req.header('cookie') ?? '')) {
         const cached = await b.match(key);
         if (cached) {
+          noteEdge('/__fi/spa-shell', 'HIT', c.get('db'), maybeCtx(c));
           const out = withState(cached, 'HIT');
           /* 浏览器侧短缓存与 SHELL_TTL 同值：壳内容全站同值（标题/语言/主题/预载清单），站点已接受
            * 同级边缘陈旧窗口，浏览器再吃一次即可把 F5/回访的整次回源 RTT（跨境 ~0.5s+）直接省掉。
@@ -514,6 +583,8 @@ export function shellCache() {
       }
 
       await next();
+      /* B4：壳页回源即 miss（非 200 / 带 Set-Cookie 等提前返回也算 miss，计入分母） */
+      noteEdge('/__fi/spa-shell', 'MISS', c.get('db'), maybeCtx(c));
       const res = c.res;
       if (res.status !== 200) return;
       if (res.headers.has('set-cookie')) return;

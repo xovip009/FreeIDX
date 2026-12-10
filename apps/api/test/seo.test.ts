@@ -45,9 +45,15 @@ function rules(extState?: Record<string, unknown>): SqlRule[] {
     { test: /FROM bbs_forum WHERE fid/, first: FORUM_OPEN },
     { test: /bbs_forum_access/, rows: [] },
     { test: /message_fmt FROM bbs_post/, first: { message_fmt: '<p>首贴内容</p>' } },
+    { test: /SELECT subject,username FROM bbs_thread WHERE tid = \? AND ok = 1/, first: { subject: '标题 <OG> & 分享', username: 'admin' } },
     { test: /FROM bbs_thread WHERE tid = \?/, first: { subject: '你好世界', username: 'admin', create_date: 1700000001, posts: 1, ok: 1 } },
-    { test: /FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000/, rows: [{ tid: 2, last_date: 1700000002 }] },
+    { test: /FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000/, rows: [{ tid: 2, last_date: 1700000002, tags: '新闻,攻略' }] },
+    { test: /FROM bbs_collection WHERE enabled = 1/, rows: [{ slug: 'starter-guide' }] },
+    { test: /FROM bbs_collection WHERE slug = \?/, first: { name: '新手指南', intro: '从零开始', tids: '[2]' } },
+    { test: /instr\(.*tags.*\) > 0/, rows: [{ tid: 2, subject: '你好世界' }] },
+    { test: /FROM bbs_thread t LEFT JOIN bbs_user u/, rows: [{ tid: 2, subject: '你好 <b>世界</b> & 朋友', summary: '<p>摘要<b>粗</b></p>', last_date: 1700000002, author: 'admin' }] },
     { test: /FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 50/, rows: [{ tid: 2, subject: '你好世界' }] },
+    { test: /FROM bbs_thread WHERE ok = 1 AND tid IN/, rows: [{ tid: 2, subject: '你好世界' }] },
     { test: /FROM bbs_thread WHERE fid = \?/, rows: [{ tid: 2, subject: '你好世界' }] },
     { test: /FROM bbs_thread WHERE uid = \?/, rows: [{ tid: 2, subject: '你好世界' }] },
     { test: /FROM bbs_user WHERE uid = \?/, first: { username: 'admin' } },
@@ -109,7 +115,7 @@ describe('robots 装配引擎（核心）', () => {
   });
 
   it('核心基线规则保留（含 serach-* 历史拼写）', () => {
-    expect(CORE_ROBOTS_BASE).toEqual(['User-agent: *', 'Disallow: /admin', 'Disallow: /user-*', 'Disallow: /serach-*']);
+    expect(CORE_ROBOTS_BASE).toEqual(['User-agent: *', 'Disallow: /admin', 'Disallow: /user-*', 'Disallow: /serach-*', 'Disallow: /api/stats/', 'Disallow: /api/admin/']);
   });
 });
 
@@ -147,6 +153,9 @@ describe('sitemap.xml（契约 ③ registerRoute）', () => {
     expect(xml).toContain('<loc>http://localhost/forum/1</loc>');
     expect(xml).toContain('<loc>http://localhost/thread/2</loc>');
     expect(xml).toContain('<lastmod>2023-11-14</lastmod>');
+    // A 聚合页收录：启用合集 + 热门标签（从主题 tags 顺带统计）
+    expect(xml).toContain('<loc>http://localhost/collections/starter-guide</loc>');
+    expect(xml).toContain('<loc>http://localhost/tags/%E6%96%B0%E9%97%BB</loc>');
   });
 
   it('停用 seo 后 404（属插件职责，核心不代发 sitemap）', async () => {
@@ -154,6 +163,67 @@ describe('sitemap.xml（契约 ③ registerRoute）', () => {
     const res = await app.request('/sitemap.xml', { headers: HUMAN }, env as never);
     const body = (await res.json()) as { code: number };
     expect(body.code).toBe(-4);
+  });
+});
+
+describe('feed.xml（A1 RSS 订阅源）', () => {
+  it('启用：输出 RSS 2.0，主题标题/摘要去标签并转义', async () => {
+    const { env } = envFor();
+    const res = await app.request('/feed.xml', { headers: HUMAN }, env as never);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('application/rss+xml');
+    const xml = await res.text();
+    expect(xml).toContain('<rss version="2.0">');
+    expect(xml).toContain('<title>你好 世界 &amp; 朋友</title>'); // 标题标签被剥离 + XML 转义
+    expect(xml).toContain('<description>摘要粗</description>'); // 摘要 HTML 去标签
+    expect(xml).toContain('<link>http://localhost/thread/2</link>');
+    expect(xml).toContain('<author>admin</author>');
+  });
+
+  it('停用 seo 后 404（随插件启停）', async () => {
+    const { env } = envFor({ seo: { installed: 1, enable: 0 } });
+    const res = await app.request('/feed.xml', { headers: HUMAN }, env as never);
+    const body = (await res.json()) as { code: number };
+    expect(body.code).toBe(-4);
+  });
+});
+
+describe('og/*.svg（A2 动态 OG 分享图）', () => {
+  it('返回 SVG 且标题 XML 转义、含作者', async () => {
+    const { env } = envFor();
+    const res = await app.request('/og/2.svg', { headers: HUMAN }, env as never);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('image/svg+xml');
+    const svg = await res.text();
+    expect(svg).toContain('<svg');
+    expect(svg).toContain('标题  &amp; 分享'); // 标题标签被剥离，& 被 XML 转义
+    expect(svg).not.toContain('<OG>'); // 杜绝原始标签注入
+    expect(svg).toContain('admin');
+  });
+
+  it('B1 版块 /og/f{fid}.svg：返回版块名、无作者落款', async () => {
+    const { env } = envFor();
+    const res = await app.request('/og/f1.svg', { headers: HUMAN }, env as never);
+    expect(res.status).toBe(200);
+    const svg = await res.text();
+    expect(svg).toContain('默认版块');
+    expect(svg).not.toContain('>admin<'); // 版块封面不带作者落款
+  });
+
+  it('B1 用户 /og/u{uid}.svg：返回用户名', async () => {
+    const { env } = envFor();
+    const res = await app.request('/og/u1.svg', { headers: HUMAN }, env as never);
+    expect(res.status).toBe(200);
+    const svg = await res.text();
+    expect(svg).toContain('admin');
+  });
+
+  it('非法路径 404', async () => {
+    const { env } = envFor();
+    const res = await app.request('/og/nope.svg', { headers: HUMAN }, env as never);
+    expect(res.status).toBe(404);
+    const res2 = await app.request('/og/fnope.svg', { headers: HUMAN }, env as never);
+    expect(res2.status).toBe(404);
   });
 });
 
@@ -224,6 +294,57 @@ describe('爬虫预渲染分发（§16.1 核心管线）', () => {
     expect(html).toContain('DiscussionForumPosting'); // 契约 ⑤：seo 插件贡献 JSON-LD
     expect(html).toContain('og:title');
     expect(html).toContain('<p>首贴内容</p>');
+  });
+
+  it('B2 版块页 → CollectionPage（集合页）+ 面包屑，版块名取 forumName', async () => {
+    const { env } = envFor();
+    const res = await app.request('/forum/1', { headers: BOT }, env as never);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('"@type":"CollectionPage"');
+    expect(html).toContain('"name":"默认版块"');
+    expect(html).toContain('"@type":"BreadcrumbList"');
+    expect(html).toContain('og:image" content="http://localhost/og/f1.svg"'); // B1 动态 OG
+  });
+
+  it('B2 用户页 → ProfilePage（个人页），mainEntity 带用户名', async () => {
+    const { env } = envFor();
+    const res = await app.request('/user/1', { headers: BOT }, env as never);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('"@type":"ProfilePage"');
+    expect(html).toContain('"@type":"Person"');
+    expect(html).toContain('"name":"admin"');
+    expect(html).toContain('og:image" content="http://localhost/og/u1.svg"'); // B1 动态 OG
+  });
+
+  it('A 标签聚合页 → 预渲染正文 + CollectionPage + 面包屑', async () => {
+    const { env } = envFor();
+    const res = await app.request('/tags/news', { headers: BOT }, env as never);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('<h1>news</h1>');
+    expect(html).toContain('"@type":"CollectionPage"');
+    expect(html).toContain('"@type":"BreadcrumbList"');
+    // C2 聚合页 ItemList：core 侧查询的主题条目透传为 mainEntity
+    expect(html).toContain('"@type":"ItemList"');
+    expect(html).toContain('"numberOfItems":1');
+    expect(html).toContain('"url":"http://localhost/thread/2"');
+    expect(html).toContain('<link rel="canonical" href="http://localhost/tags/news">');
+  });
+
+  it('A 内容合集页 → 预渲染正文 + CollectionPage + 面包屑', async () => {
+    const { env } = envFor();
+    const res = await app.request('/collections/starter-guide', { headers: BOT }, env as never);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('<h1>新手指南</h1>');
+    expect(html).toContain('"@type":"CollectionPage"');
+    expect(html).toContain('<li><a href="/thread/2">你好世界</a></li>');
+    // C2 合集页同样输出 ItemList
+    expect(html).toContain('"@type":"ItemList"');
+    expect(html).toContain('"name":"你好世界"');
+    expect(html).toContain('"url":"http://localhost/thread/2"');
   });
 
   it('R2 已有 seo/2.html 产物 → 直接吐出（生成侧写权在 T2-7）', async () => {

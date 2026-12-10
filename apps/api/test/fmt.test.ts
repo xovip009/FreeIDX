@@ -2,7 +2,7 @@
  * T2-5 写时定稿测试：发帖/回帖内容的写时定稿与 HTML 化。
  */
 import { describe, expect, it } from 'vitest';
-import { decorateImages, htmlSpecialChars, MESSAGE_MAX_CHARS, postMessageFmt, xnTxtToHtml } from '../src/core/fmt';
+import { decorateImages, decorateMedia, htmlSpecialChars, MESSAGE_MAX_CHARS, postMessageFmt, xnTxtToHtml } from '../src/core/fmt';
 
 describe('htmlSpecialChars（htmlspecialchars ENT_QUOTES 等价）', () => {
   it('五字符转义，& 优先', () => {
@@ -50,7 +50,9 @@ describe('截断与引用前置', () => {
 
 /* 性能项 16-a：正文图片统一补 loading="lazy" decoding="async"（读路径不二次过滤，只能写时定稿） */
 describe('decorateImages（正文图片降级）', () => {
-  const PLACEHOLDER = ' loading="lazy" decoding="async"';
+  /* B2：正文第一张图是 LCP 候选，补 eager + fetchpriority=high；其余仍 lazy */
+  const FIRST = ' loading="eager" decoding="async" fetchpriority="high"';
+  const PLACEHOLDER = FIRST;
 
   it('普通 img 补两个属性，正文其它部分不动', () => {
     expect(decorateImages('<p>文字</p><img src="/a.png" alt="x">')).toBe(
@@ -62,7 +64,7 @@ describe('decorateImages（正文图片降级）', () => {
     const once = decorateImages('<img src="/a.png">');
     expect(decorateImages(once)).toBe(once);
     expect(decorateImages('<img src="/a.png" loading="eager" decoding="sync">')).toBe(
-      '<img src="/a.png" loading="eager" decoding="sync">',
+      '<img src="/a.png" loading="eager" decoding="sync" fetchpriority="high">',
     );
   });
 
@@ -82,10 +84,33 @@ describe('decorateImages（正文图片降级）', () => {
     expect(decorateImages('&lt;img src="x"&gt;')).toBe('&lt;img src="x"&gt;');
   });
 
+  it('B2：多图时仅第一张 eager，其余仍 lazy', () => {
+    const html = decorateImages('<img src="/a.png"><img src="/b.png"><img src="/c.png">');
+    expect(html).toContain('src="/a.png" loading="eager" decoding="async" fetchpriority="high"');
+    expect(html).toContain('src="/b.png" loading="lazy" decoding="async"');
+    expect(html).toContain('src="/c.png" loading="lazy" decoding="async"');
+  });
+
+  it('B1：本站附件预览图补 srcset（400w/800w/1600w），外链不补', () => {
+    const html = decorateImages('<img src="/api/attachments/42/preview"><img src="https://cdn.example/x.png">');
+    expect(html).toContain('srcset="/api/attachments/42/preview?t=1 400w, /api/attachments/42/preview?w=800 800w, /api/attachments/42/preview 1600w"');
+    expect(html).toContain('sizes="(max-width: 800px) 100vw, 800px"');
+    expect(html).not.toContain('srcset="https://cdn.example');
+  });
+
+  it('B1 视频懒加载：iframe 补 loading，幂等且不改其它标签', () => {
+    expect(decorateMedia('<iframe src="https://player.bilibili.com/x"></iframe>')).toBe(
+      '<iframe src="https://player.bilibili.com/x" loading="lazy"></iframe>',
+    );
+    const once = decorateMedia('<iframe src="https://x"></iframe>');
+    expect(decorateMedia(once)).toBe(once);
+    expect(decorateMedia('<iframex></iframex>')).toBe('<iframex></iframex>');
+  });
+
   it('写时定稿：普通用户与管理员通道都补属性，message 原文不受影响', () => {
     const src = '<p><img src="/a.png"></p>';
     /* sanitize 输出单标签用自闭合写法（`<img ... />`），这里对两种写法都容忍 */
-    const EXPECT = /<img src="\/a\.png" loading="lazy" decoding="async"\s*\/?>/;
+    const EXPECT = /<img src="\/a\.png" loading="eager" decoding="async" fetchpriority="high"\s*\/?>/;
     const user = postMessageFmt({ message: src, doctype: 0 }, 10);
     expect(user.message_fmt).toMatch(EXPECT);
     expect(user.message).toBe(src); // 编辑用原文不带属性

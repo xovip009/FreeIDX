@@ -1,6 +1,6 @@
 {
   "name": "@freeidx/api",
-  "version": "2.2.0",
+  "version": "2.9.58",
   "private": true,
   "type": "module",
   "scripts": {
@@ -14,8 +14,9 @@
     "db:migrations:check": "wrangler d1 migrations list freeidx --local --json",
     "db:schema:dump": "node scripts/schema.mjs dump",
     "db:schema:check": "node scripts/schema.mjs check",
+    "db:sql:check": "node ../../scripts/check-real-d1.mjs",
     "db:seed": "wrangler d1 execute freeidx --local --file=./seed/seed.sql",
-    "db:seed:remote": "wrangler d1 execute freeidx --local=false --file=./seed/seed.sql"
+    "db:seed:remote": "wrangler d1 execute freeidx --remote --file=./seed/seed.sql"
   },
   "dependencies": {
     "@freeidx/shared": "workspace:*",

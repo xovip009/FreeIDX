@@ -1,0 +1,198 @@
+/**
+ * UI 自检：面包屑 + 长任务监测 + Service Worker 心跳守望。
+ *
+ * 背景：用户出现过「发帖页渲染完整、能滚动，但所有按钮和输入框都点不动」的现象。
+ * 滚动由合成器线程处理，不依赖 JS；这类症状通常是主线程被同步长任务占满。
+ * 主线程被占满时页面自己无法上报，因此心跳守望放在 SW 独立线程：
+ *  - 页面每 2s 把「最后做了什么」+ 构建指纹通过 postMessage 交给 SW；
+ *  - SW 连续 9s 收不到可见页的心跳，就以 SW 线程身份 POST /api/diag；
+ *  - 长任务（>800ms）在结束时由页面直接上报，便于抓到未发展成完全冻结的卡顿。
+ *
+ * 约束：全部采集/上报 fail-soft，绝不影响页面交互；不采集正文、Cookie 等敏感内容，
+ * detail 仅含路由、构建号与步骤标签。
+ */
+declare const __APP_VERSION__: string;
+declare const __COMMIT_SHA__: string;
+
+const BC_KEY = 'freeidx_ui_bc';
+const VID_KEY = 'freeidx_telemetry_vid';
+const MAX_BREADCRUMBS = 40;
+const HEARTBEAT_MS = 2000;
+
+interface Crumb {
+  /** timestamp ms */
+  t: number;
+  /** 步骤标签（不含正文） */
+  s: string;
+}
+
+let lastMark: { s: string; t: number } | null = null;
+let csrfMissing = false;
+
+function readCrumbs(): Crumb[] {
+  try {
+    const raw = sessionStorage.getItem(BC_KEY);
+    if (!raw) return [];
+    const v: unknown = JSON.parse(raw);
+    return Array.isArray(v) ? (v as Crumb[]).filter((x) => x && typeof x.s === 'string').slice(-MAX_BREADCRUMBS) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 记录一个步骤。同一标签 1 秒内只落一次，避免高频回调把 sessionStorage 写爆。
+ * 这是排查时唯一能拿到的「卡住前最后做了什么」，关键路径应主动打点。
+ */
+export function mark(step: string): void {
+  const s = String(step).slice(0, 120);
+  const now = Date.now();
+  if (lastMark && lastMark.s === s && now - lastMark.t < 1000) return;
+  lastMark = { s, t: now };
+  const list = readCrumbs();
+  list.push({ t: now, s });
+  if (list.length > MAX_BREADCRUMBS) list.splice(0, list.length - MAX_BREADCRUMBS);
+  try {
+    sessionStorage.setItem(BC_KEY, JSON.stringify(list));
+  } catch {
+    /* 隐私模式/禁用存储时退化为仅内存，不影响页面 */
+  }
+}
+
+function visitorId(): string {
+  try {
+    return localStorage.getItem(VID_KEY) || 'anon';
+  } catch {
+    return 'anon';
+  }
+}
+
+function csrfToken(): string {
+  try {
+    const m = /(?:^|;\s*)csrf=([^;]+)/.exec(document.cookie);
+    return m?.[1] ? decodeURIComponent(m[1]) : '';
+  } catch {
+    return '';
+  }
+}
+
+function buildId(): string {
+  try {
+    return __COMMIT_SHA__ || __APP_VERSION__ || '';
+  } catch {
+    return '';
+  }
+}
+
+/** 上报单条诊断；keepalive 使页面在卸载瞬间也能发出去 */
+export function reportDiag(kind: 'ui_freeze' | 'long_task' | 'stale_asset' | 'composer_rebuild', durationMs: number, detail: Record<string, unknown>): void {
+  try {
+    const body = JSON.stringify({ vid: visitorId(), kind, durationMs, detail: JSON.stringify(detail) });
+    void fetch('/api/diag', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'X-CSRF-Token': csrfToken() },
+      body,
+      keepalive: true,
+      cache: 'no-store',
+    }).catch(() => undefined);
+  } catch {
+    /* 诊断通道失败绝不影响业务 */
+  }
+}
+
+/**
+ * 陈旧资源检测：用户曾出现「换浏览器即恢复」，最可能是旧浏览器命中了已下线的 JS chunk。
+ * 对比页面实际加载的入口 chunk 与服务端当前 SPA 壳引用的入口 chunk；不一致即上报。
+ * 不用版本号比较——项目 Git Tag 长期停在 v2.2.0，前端版本常量并不随发版变化。
+ */
+async function checkStaleAsset(): Promise<void> {
+  try {
+    const loaded = performance
+      .getEntriesByType('resource')
+      .map((e) => e.name)
+      .find((u) => /\/assets\/index-[A-Za-z0-9_-]+\.js(?:\?|$)/.test(u));
+    if (!loaded) return;
+    const actual = /\/assets\/([^?]+\.js)/.exec(loaded)?.[1];
+    const html = await fetch(location.pathname, { cache: 'no-store' }).then((r) => r.text());
+    const expected = /src="\/assets\/(index-[A-Za-z0-9_-]+\.js)"/.exec(html)?.[1];
+    if (actual && expected && actual !== expected) {
+      mark(`stale_asset:${actual}!=${expected}`);
+      reportDiag('stale_asset', 0, { path: location.pathname, actual, expected, build: buildId(), bc: readCrumbs() });
+    }
+  } catch {
+    /* 检测失败不影响页面 */
+  }
+}
+
+function heartbeat(): void {
+  const sw = navigator.serviceWorker?.controller;
+  if (!sw) return;
+  const csrf = csrfToken();
+  if (!csrf) {
+    /* GET 会由 CSRF 中间件下发 cookie；首次缺失时补一次，下次心跳带上 */
+    if (!csrfMissing) {
+      csrfMissing = true;
+      void fetch('/api/health', { cache: 'no-store' }).catch(() => undefined);
+    }
+    return;
+  }
+  csrfMissing = false;
+  try {
+    sw.postMessage({
+      type: 'WD_HEARTBEAT',
+      vid: visitorId(),
+      csrf,
+      path: location.pathname,
+      build: buildId(),
+      visibility: document.visibilityState,
+      bc: readCrumbs(),
+    });
+  } catch {
+    /* SW 通道不可用时静默降级为无守望 */
+  }
+}
+
+/** 安装自检；返回卸载函数。重复安装由 module 级 single-flight 保证 */
+let installed = false;
+export function installUiWatchdog(): () => void {
+  if (installed) return () => undefined;
+  installed = true;
+  mark('watchdog:install');
+
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') {
+      mark('watchdog:visible');
+      heartbeat();
+    }
+  };
+  document.addEventListener('visibilitychange', onVisible);
+  const timer = window.setInterval(heartbeat, HEARTBEAT_MS);
+  heartbeat();
+  void checkStaleAsset();
+
+  const observers: PerformanceObserver[] = [];
+  try {
+    if (typeof PerformanceObserver !== 'undefined') {
+      const po = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          const ms = Math.round(entry.duration);
+          if (ms < 800) continue;
+          mark(`long_task:${ms}ms`);
+          /* 3s 以上直接上报，未到完全冻结也能留痕；SW 会按 vid 冷却去重 */
+          if (ms >= 3000) reportDiag('long_task', ms, { path: location.pathname, build: buildId(), bc: readCrumbs() });
+        }
+      });
+      po.observe({ entryTypes: ['longtask'] });
+      observers.push(po);
+    }
+  } catch {
+    /* 不支持 longtask 的浏览器跳过 */
+  }
+
+  return () => {
+    window.clearInterval(timer);
+    document.removeEventListener('visibilitychange', onVisible);
+    observers.forEach((o) => o.disconnect());
+    installed = false;
+  };
+}

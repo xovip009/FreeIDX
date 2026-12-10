@@ -16,14 +16,14 @@
  *  2) 价格/安装量/销量/认证等列来自官方插件市场接口，本地扩展无数据，整体不出。
  *  3) [返回] 是回列表的链接，不用 history.back()——直接输 URL 进入本页时不会退出后台。
  */
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type Dispatch, type FormEvent, type SetStateAction } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useParams } from 'react-router';
-import { getExtension, putExtension } from '../api';
+import { getExtension, putExtension, testAiProvider } from '../api';
 import { useAdminLang, useAdminT, type AdminT } from '../t';
 import { useAdminAction } from '../use-action';
 import { apiErrorMessage } from '../../lib/errors';
-import { extName } from './ExtensionPage';
+import { extName } from '../extName';
 import { ExtIcon } from './ext-icon';
 import { AdSlotGrid } from './AdSlotGrid';
 import { McpTokenGrid } from './McpTokenGrid';
@@ -44,6 +44,18 @@ function parseJsonObject(text: string, label: string, t: AdminT): Record<string,
   if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(t('ext_json_not_object', '{label}需为 JSON 对象', { label }));
   return v as Record<string, unknown>;
 }
+
+/** 内置 AI 供应商（与后端 AI_PROVIDERS 对齐；label 走 ai_provider_* 词条，AdminT 合并 bbs 字典可命中） */
+const BUILTIN_PROVIDERS = [
+  { id: 'tongyi', key: 'ai_provider_tongyi' },
+  { id: 'deepseek', key: 'ai_provider_deepseek' },
+  { id: 'zhipu', key: 'ai_provider_zhipu' },
+  { id: 'moka', key: 'ai_provider_moka' },
+  { id: 'tianshu', key: 'ai_provider_tianshu' },
+] as const;
+const BUILTIN_PROVIDER_IDS = new Set<string>(BUILTIN_PROVIDERS.map((p) => p.id));
+/** 自定义供应商 id 校验：小写字母/数字/中划线（OpenAI 兼容端点标识惯例） */
+const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
 function getPath(obj: Record<string, unknown>, path: string[]): unknown {
   let cur: unknown = obj;
@@ -229,6 +241,17 @@ export function ExtensionEditPage() {
         if (!new RegExp(f.keyPattern).test(k)) throw new Error(t('ext_key_pattern_err', '「{label}」的键「{key}」不符合格式要求（{pattern}）', { label: extText(f.label, lang), key: k, pattern: f.keyPattern }));
       }
     }
+    // 自定义供应商：id 仅限小写字母/数字/中划线，且不可与内置或其它自定义重复
+    const customList = (draft.customProviders as Array<Record<string, unknown>> | undefined) ?? [];
+    const customIds = customList.map((c) => String(c.id ?? '').trim()).filter(Boolean);
+    for (const cid of customIds) {
+      if (!CUSTOM_ID_RE.test(cid) || BUILTIN_PROVIDER_IDS.has(cid)) {
+        throw new Error(t('admin_ai_custom_id_err', 'ID 仅限小写字母/数字/中划线，且不可与内置或其它自定义重复'));
+      }
+    }
+    if (new Set(customIds).size !== customIds.length) {
+      throw new Error(t('admin_ai_custom_id_err', 'ID 仅限小写字母/数字/中划线，且不可与内置或其它自定义重复'));
+    }
     const body: { config?: Record<string, unknown>; secretPatch?: Record<string, unknown> } = {};
     if (schema.fields.length) body.config = draft;
     const patch: Record<string, unknown> = {};
@@ -236,6 +259,13 @@ export function ExtensionEditPage() {
       if (f.target !== 'secret') continue; // password / text / textarea 密钥统一走增量合并
       const v = secretDraft[f.key]?.trim();
       if (v) patch[f.key] = v;
+    }
+    // 自定义供应商密钥（存 ext:ai:secret 的 `${id}Key`，与后端 getAllProviders 的 secretKey 一致）
+    for (const c of customList) {
+      const cid = String(c.id ?? '').trim();
+      if (!cid) continue;
+      const v = secretDraft[`${cid}Key`]?.trim();
+      if (v) patch[`${cid}Key`] = v;
     }
     if (Object.keys(patch).length) body.secretPatch = patch;
     const r = await putExtension(id, body);
@@ -565,6 +595,20 @@ export function ExtensionEditPage() {
                 )}
               </p>
             </form>
+
+            {/* AI 插件专属（v2.6.1）：自定义供应商（不固定死）+ 模型连通性测试。置于 form 外避免误触提交 */}
+            {id === 'ai' && draft && (
+              <div className="space-y-3">
+                <AiCustomProviders
+                  t={t}
+                  draft={draft}
+                  setIn={setIn}
+                  secretDraft={secretDraft}
+                  setSecretDraft={setSecretDraft}
+                />
+                <AiTestCard t={t} draft={draft} />
+              </div>
+            )}
           </Card>
 
           {/* 广告位管理并入「广告系统」插件页：配置表单在上，槽位表在下（原顶层「广告位」tab 已移除） */}
@@ -581,5 +625,192 @@ export function ExtensionEditPage() {
         </>
       )}
     </div>
+  );
+}
+
+/** 自定义供应商行（存 ext:ai:config.customProviders；密钥另存 ext:ai:secret 的 `${id}Key`） */
+interface CustomAiProviderRow {
+  id: string;
+  name: string;
+  baseUrl: string;
+  defaultModel: string;
+}
+
+/**
+ * AI 插件「自定义供应商」管理（v2.6.1）：供应商不再固定死。
+ * 在 5 个内置之外，管理员可自行接入任意 OpenAI 兼容端点（id / 名称 / 接口地址 / 默认模型 + API 密钥）。
+ * 保存走 putExtension（config 整体写 customProviders + secretPatch 收 `${id}Key`），保存后前台面板与测试功能即用。
+ */
+function AiCustomProviders({
+  t,
+  draft,
+  setIn,
+  secretDraft,
+  setSecretDraft,
+}: {
+  t: AdminT;
+  draft: Record<string, unknown>;
+  setIn: (path: string[], v: unknown) => void;
+  secretDraft: Record<string, string>;
+  setSecretDraft: Dispatch<SetStateAction<Record<string, string>>>;
+}) {
+  const custom = (draft.customProviders as CustomAiProviderRow[] | undefined) ?? [];
+  const update = (next: CustomAiProviderRow[]): void => setIn(['customProviders'], next);
+  const patchRow = (i: number, key: keyof CustomAiProviderRow, v: string): void =>
+    update(custom.map((r, idx) => (idx === i ? { ...r, [key]: v } : r)));
+  const add = (): void => update([...custom, { id: '', name: '', baseUrl: '', defaultModel: '' }]);
+  const remove = (i: number): void => update(custom.filter((_, idx) => idx !== i));
+
+  return (
+    <section className="rounded-[6px] border border-line p-3">
+      <div className="mb-2 flex items-center justify-between">
+        <h4 className="m-0 text-[1rem] font-medium">{t('admin_ai_custom_title', '自定义供应商')}</h4>
+        <Button type="button" variant="secondary" size="sm" onClick={add}>
+          {t('admin_ai_custom_add', '添加供应商')}
+        </Button>
+      </div>
+      <p className="mt-0 mb-3 text-xs leading-relaxed text-muted-2">{t('admin_ai_custom_hint', '内置 5 个之外，可接入任意 OpenAI 兼容接口（如 agnes-ai）；保存后前台面板与测试功能即用。')}</p>
+      {custom.length === 0 ? (
+        <p className="mb-0 text-sm text-muted">{t('admin_ai_custom_add', '添加供应商')}…</p>
+      ) : (
+        <div className="space-y-3">
+          {custom.map((r, i) => (
+            <div key={i} className="grid grid-cols-1 gap-2 rounded-[4px] border border-line/60 p-2 md:grid-cols-2">
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium">{t('admin_ai_custom_id', 'ID')}</span>
+                <input
+                  value={r.id}
+                  placeholder="agnes-ai"
+                  spellCheck={false}
+                  onChange={(e) => patchRow(i, 'id', e.target.value)}
+                  className={cx(inputCls, 'font-mono text-[.8125rem]')}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium">{t('admin_ai_custom_name', '名称')}</span>
+                <input
+                  value={r.name}
+                  placeholder="Agnes AI"
+                  spellCheck={false}
+                  onChange={(e) => patchRow(i, 'name', e.target.value)}
+                  className={cx(inputCls, 'text-[.8125rem]')}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium">{t('admin_ai_custom_baseurl', '接口地址')}</span>
+                <input
+                  value={r.baseUrl}
+                  placeholder="https://api.example.com/v1"
+                  spellCheck={false}
+                  onChange={(e) => patchRow(i, 'baseUrl', e.target.value)}
+                  className={cx(inputCls, 'font-mono text-[.8125rem]')}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium">{t('admin_ai_custom_model', '默认模型')}</span>
+                <input
+                  value={r.defaultModel}
+                  placeholder="model-name"
+                  spellCheck={false}
+                  onChange={(e) => patchRow(i, 'defaultModel', e.target.value)}
+                  className={cx(inputCls, 'font-mono text-[.8125rem]')}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium">{t('admin_ai_custom_key', 'API 密钥')}</span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  disabled={!r.id.trim()}
+                  value={r.id.trim() ? (secretDraft[`${r.id.trim()}Key`] ?? '') : ''}
+                  placeholder={t('admin_ai_custom_key', 'API 密钥')}
+                  onChange={(e) => setSecretDraft((s) => ({ ...s, [`${r.id.trim()}Key`]: e.target.value }))}
+                  className={cx(inputCls, 'font-mono text-[.8125rem]')}
+                />
+              </label>
+              <div className="flex items-end">
+                <Button type="button" variant="secondary" size="sm" onClick={() => remove(i)}>
+                  {t('admin_ai_custom_delete', '删除')}
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * AI 插件「模型连通性测试」块（v2.6.1）：供应商下拉（内置 + 自定义）→ 显示当前配置模型 → 发一次最小请求验证。
+ * 用已保存的密钥与模型，不扣积分、不计费、不写审计；结果在下方展示（绿=通过 / 红=失败 + 原因）。
+ */
+function AiTestCard({
+  t,
+  draft,
+}: {
+  t: AdminT;
+  draft: Record<string, unknown>;
+}) {
+  const custom = (draft.customProviders as CustomAiProviderRow[] | undefined) ?? [];
+  const providers = [
+    ...BUILTIN_PROVIDERS.map((b) => ({ id: b.id, label: t(b.key, b.id) })),
+    ...custom.map((c) => ({ id: String(c.id ?? '').trim(), label: String(c.name ?? c.id ?? '') })),
+  ].filter((p) => p.id);
+  const [provider, setProvider] = useState(providers[0]?.id ?? 'tongyi');
+  const [busy, setBusy] = useState(false);
+  const [res, setRes] = useState<{ ok: boolean; message: string; model: string } | null>(null);
+  // 当前选中供应商被删除时回退到首个可用
+  const cur = providers.some((p) => p.id === provider) ? provider : (providers[0]?.id ?? '');
+  const model = String(draft[`${cur}Model`] ?? '');
+
+  const run = async (): Promise<void> => {
+    if (!cur) return;
+    setBusy(true);
+    setRes(null);
+    try {
+      setRes(await testAiProvider(cur));
+    } catch (e) {
+      setRes({ ok: false, message: e instanceof Error ? e.message : String(e), model: '' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="rounded-[6px] border border-line p-3">
+      <h4 className="mt-0 mb-2 text-[1rem] font-medium">{t('admin_ai_test_title', '模型连通性测试')}</h4>
+      <p className="mt-0 mb-3 text-xs leading-relaxed text-muted-2">{t('admin_ai_test_hint', '用已保存的密钥与模型发一次最小请求，不扣积分、不计费、不写审计。')}</p>
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="flex flex-col gap-1 text-xs">
+          <span className="font-medium">{t('admin_ai_test_provider', '选择供应商')}</span>
+          <Select className="min-w-[10rem]" value={cur} onChange={(e) => setProvider(e.target.value)}>
+            {providers.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </Select>
+        </label>
+        <div className="pb-1 text-xs text-muted">
+          <span className="font-medium">{t('admin_ai_test_model', '当前模型')}：</span>
+          <code className="text-[.8125rem]">{model || t('admin_ai_test_default', '(default)')}</code>
+        </div>
+        <Button type="button" loading={busy} onClick={() => void run()}>
+          {busy ? t('admin_ai_test_loading', '测试中…') : t('admin_ai_test_button', '测试')}
+        </Button>
+      </div>
+      {res && (
+        <div
+          className={cx(
+            'mt-2 rounded-[4px] px-2 py-1.5 text-sm',
+            res.ok ? 'bg-success/10 text-success' : 'bg-danger/10 text-danger',
+          )}
+        >
+          {res.ok ? t('admin_ai_test_ok', '测试通过') : t('admin_ai_test_fail', '测试失败')}：{res.message}
+        </div>
+      )}
+    </section>
   );
 }

@@ -14,8 +14,10 @@ import {
   type NavItem,
   type SiteSetting,
 } from '@freeidx/shared';
+import { setCookie } from 'hono/cookie';
 import { AppError } from '../middleware/envelope';
 import { banMessage } from './ban';
+import { isHttpsRequest } from './site';
 import { t0, type ApiT } from './i18n';
 import type { D1b } from './db';
 import { FORUM_COLS, USER_SESSION_COLS } from './db/columns';
@@ -24,7 +26,7 @@ import { remember } from './cache';
 import type { AccessCtx, AccessRow, ForumForAccess, GroupForAccess } from './access';
 import type { Env } from '../types/env';
 import { ACCESS_TOKEN_TTL, verifyJwt } from './auth/jwt';
-import { createSession, ipToLong, touchSession } from './auth/session';
+import { createSession, ipToLong, SESSION_TOUCH_INTERVAL, touchSession } from './auth/session';
 
 export interface ForumRow extends ForumForAccess {
   name: string;
@@ -302,17 +304,25 @@ function cookieOf(c: ViewerCtx, name: string): string | undefined {
   return undefined;
 }
 
-const isHttps = (siteUrl: string | undefined): boolean => (siteUrl ?? '').startsWith('https://');
 export const reqIp = (c: ViewerCtx): string =>
   c.req.header('cf-connecting-ip') ??
   c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ??
   '0.0.0.0';
 const reqIpLong = (c: ViewerCtx): number => ipToLong(reqIp(c));
 
+/**
+ * A4 + A7：Secure 跟随当前请求协议（不再读 SITE_URL）；并且必须用 Hono 的 setCookie（append），
+ * 不能用 c.header('Set-Cookie', ...) 覆盖——JWT 重建 session 时 csrf 中间件已在响应上签发了
+ * csrf Cookie，覆盖会让刚签发的 csrf 丢失，前端下一次写请求直接 403。
+ */
 function setSidCookie(c: ViewerCtx, sid: string): void {
-  const attrs = ['Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${ACCESS_TOKEN_TTL}`];
-  if (isHttps(c.env.SITE_URL)) attrs.push('Secure');
-  c.header('Set-Cookie', `sid=${sid}; ${attrs.join('; ')}`);
+  setCookie(c as unknown as Parameters<typeof setCookie>[0], 'sid', sid, {
+    path: '/',
+    httpOnly: true,
+    sameSite: 'Lax',
+    secure: isHttpsRequest(c),
+    maxAge: ACCESS_TOKEN_TTL,
+  });
 }
 
 /**
@@ -349,19 +359,20 @@ export async function loadViewer(cache: Cache, db: D1b, c: ViewerCtx): Promise<V
   if (sid) {
     const sess = await db
       .prepare<{ uid: number; last_date: number }>(
-        'SELECT uid,last_date FROM bbs_session WHERE sid = ?',
+        'SELECT uid,last_date,url FROM bbs_session WHERE sid = ?',
       )
       .bind(sid)
-      .first<{ uid: number; last_date: number }>();
+      .first<{ uid: number; last_date: number; url: string }>();
     if (sess && Number(sess.uid) > 0) {
       sessionFound = true;
       uid = Number(sess.uid);
-      if (Math.floor(Date.now() / 1000) - Number(sess.last_date) > 60) {
+      // B1：D1 活跃写从 60s 降到 180s（在线口径由 5min GC 决定，精度不变）；URL 未变则不写列
+      if (Math.floor(Date.now() / 1000) - Number(sess.last_date) > SESSION_TOUCH_INTERVAL) {
         const url = new URL(c.req.url).pathname;
         const ex = (
           c as unknown as { executionCtx?: { waitUntil?: (pr: Promise<unknown>) => void } }
         ).executionCtx;
-        if (ex?.waitUntil) ex.waitUntil(touchSession(db, sid, url));
+        if (ex?.waitUntil) ex.waitUntil(touchSession(db, sid, url, sess.url));
       }
     }
   }

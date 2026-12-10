@@ -110,12 +110,9 @@ describe('POST /api/auth/password-reset/request', () => {
   });
 
   it('IP 维度预算耗尽：换任意邮箱也静默成功、不落 token（挡换邮箱轰炸）', async () => {
-    // 预算键只挂 L2（bbs_cache），故这里让 send_ip: 的计数读为 10（= IP_SEND_CAP），其余键照常 miss
+    // 预算改走 bbs_rate_counter 原子计数（小时桶）：返回 cnt=11 即已超 IP_SEND_CAP=10
     const { env, calls } = makeEnv([
-      {
-        test: /SELECT v FROM bbs_cache WHERE k = \? AND/,
-        first: (p: readonly unknown[]) => (String(p[0]).startsWith('send_ip:') ? { v: '10' } : null),
-      },
+      { test: /INSERT INTO bbs_rate_counter/, first: { cnt: 11 } },
     ]);
     const res = await app.request('/api/auth/password-reset/request', post('/x', { email: 'other@b.c' }), env);
     const body = await res.text(); // 只读一次：下面既要比 code 又要逐字节比对
@@ -151,6 +148,31 @@ describe('POST /api/auth/password-reset/confirm', () => {
     const res = await app.request('/api/auth/password-reset/confirm', post('/x', { email: 'a@b.c', token: 'bad', password: PW }), env);
     expect((await jsonOf(res)).code).toBe(Code.FORM_EMAIL_CODE_ERROR);
     expect(calls.some((c) => /UPDATE bbs_user SET password/.test(c.sql))).toBe(false);
+  });
+
+  /* B5：CAS 原子消费（used 0→1）抢不到的并发请求必须立即失败，且绝不改密/删会话。
+   * 修复前两笔都读到 used=0 → 都改口令且都回成功；修复后仅 changes=1 的那笔继续。 */
+  it('CAS 抢不到 token（changes=0）→ 校验失败，不改密、不吊销会话', async () => {
+    const { env, calls } = makeEnv([
+      { test: /SELECT id FROM bbs_email_code WHERE email/, first: { id: 5 } },
+      { test: /UPDATE bbs_email_code SET used = 1 WHERE id = \? AND used = 0/, changes: 0 },
+    ]);
+    const res = await app.request('/api/auth/password-reset/confirm', post('/x', { email: 'a@b.c', token: 'tok', password: PW }), env);
+    expect((await jsonOf(res)).code).toBe(Code.FORM_EMAIL_CODE_ERROR);
+    expect(calls.some((c) => /UPDATE bbs_user SET password/.test(c.sql))).toBe(false);
+    expect(calls.some((c) => /DELETE FROM bbs_session WHERE uid = \?/.test(c.sql))).toBe(false);
+  });
+
+  it('并发两笔同 token：首笔消费成功，次笔 changes=0 失败（口令只改一次）', async () => {
+    let claimCount = 0;
+    const { env } = makeEnv([
+      { test: /SELECT id FROM bbs_email_code WHERE email/, first: { id: 5 } },
+      { test: /UPDATE bbs_email_code SET used = 1 WHERE id = \? AND used = 0/, changes: () => (++claimCount === 1 ? 1 : 0) },
+    ]);
+    const req = () => app.request('/api/auth/password-reset/confirm', post('/x', { email: 'a@b.c', token: 'tok', password: PW }), env);
+    const results = await Promise.all([req(), req()]).then((rs) => Promise.all(rs.map(jsonOf)));
+    expect(results.filter((r) => r.code === Code.OK)).toHaveLength(1);
+    expect(results.filter((r) => r.code === Code.FORM_EMAIL_CODE_ERROR)).toHaveLength(1);
   });
 
   it('口令格式非法 → 校验失败', async () => {

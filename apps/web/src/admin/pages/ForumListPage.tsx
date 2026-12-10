@@ -19,7 +19,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router';
-import { CONTENT_LANG_NATIVE_NAMES, FORUM_LANG_UNRESTRICTED, type ContentLang } from '@freeidx/shared';
+import { CONTENT_LANG_NATIVE_NAMES, FORUM_LANG_UNRESTRICTED, forumIconOf, type ContentLang } from '@freeidx/shared';
 import { deleteForum, getForums, updateForum, createForum, uploadForumIcon } from '../api';
 import type { AdminForumRow, ForumInput } from '../types';
 import { useAdminT } from '../t';
@@ -348,9 +348,9 @@ export function ForumListPage() {
                     <td className="whitespace-nowrap text-xs text-muted-2">{langLabel(r)}</td>
                     <td>
                       {r.icon_url ? (
-                        <img src={r.icon_url} alt={r.name} className="mx-auto size-12 rounded object-contain" />
+                        <img loading="lazy" decoding="async" src={r.icon_url} alt={r.name} className="mx-auto size-12 rounded object-contain" />
                       ) : (
-                        <Icon name="folder" className="mx-auto size-10 text-muted-2" title={t('admin_default_icon', '默认图标')} />
+                        <Icon name={forumIconOf(r.name)} className="mx-auto size-10 text-muted-2" title={t('admin_auto_icon', '按版块名自动匹配')} />
                       )}
                     </td>
                     <td>

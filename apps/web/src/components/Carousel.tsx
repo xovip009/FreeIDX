@@ -1,10 +1,13 @@
 /**
  * 发现页轮播：4 秒自动播放、高 18rem、cover 裁切、圆角 5px（移动端 0）。
  * 数据来自 light 扩展 slides（每行 名称|链接|图片，最多 8 条）；无数据时整块不渲染（插件停用零残留）。
- * 交互：上一张/下一张圆钮 + 右下指示点；自动播放 4000ms，hover 暂停。
+ * 交互：上一张/下一张圆钮 + 右下指示点；自动播放 4000ms，hover 暂停；
+ * 另有显式暂停/继续钮（键盘可达），页面隐藏时暂停，prefers-reduced-motion 下默认暂停且无过渡。
  */
 import { useEffect, useState } from 'react';
 import type { LightSlide } from '../store/theme';
+import { useT } from '../lib/i18n';
+import { useMediaQuery } from '../hooks/useMediaQuery';
 import { Icon } from './icons';
 import { cx } from './ui';
 
@@ -18,8 +21,13 @@ const INTERVAL_MS = 4000;
 const slideKey = (s: LightSlide, i: number): string => `${s.name}|${s.pic}|${i}`;
 
 export function Carousel({ slides }: { slides: LightSlide[] }) {
+  const t = useT();
   const [idx, setIdx] = useState(0);
-  const [paused, setPaused] = useState(false);
+  const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
+  /** 首值跟随系统减少动态偏好；之后由用户显式接管 */
+  const [manualPaused, setManualPaused] = useState(reducedMotion);
+  const [hoverPaused, setHoverPaused] = useState(false);
+  const paused = manualPaused || hoverPaused;
   const count = slides.length;
 
   useEffect(() => {
@@ -27,6 +35,15 @@ export function Carousel({ slides }: { slides: LightSlide[] }) {
     const timer = window.setInterval(() => setIdx((i) => (i + 1) % count), INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [count, paused]);
+
+  /* 页面切到后台立即停表；回到前台不自动续播，交给显式按钮决定 */
+  useEffect(() => {
+    const onVisibility = (): void => {
+      if (document.hidden) setManualPaused(true);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
 
   useEffect(() => {
     if (idx >= count) setIdx(0);
@@ -38,15 +55,15 @@ export function Carousel({ slides }: { slides: LightSlide[] }) {
   return (
     <div
       className="discovery-carousel relative mb-4 bg-lt-soft"
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
+      onMouseEnter={() => setHoverPaused(true)}
+      onMouseLeave={() => setHoverPaused(false)}
       role="region"
-      aria-label="carousel"
+      aria-label={t('carousel_region')}
     >
       {slides.map((s, i) => (
         <div
           key={slideKey(s, i)}
-          className={cx('absolute inset-0 transition-opacity duration-500', i === idx ? 'opacity-100' : 'pointer-events-none opacity-0')}
+          className={cx('absolute inset-0', !reducedMotion && 'transition-opacity duration-500', i === idx ? 'opacity-100' : 'pointer-events-none opacity-0')}
         >
           {s.url ? (
             <a href={s.url} target="_blank" rel="noreferrer" className="block size-full">
@@ -61,29 +78,44 @@ export function Carousel({ slides }: { slides: LightSlide[] }) {
         <>
           <button
             type="button"
-            aria-label="prev"
-            className="absolute left-3 top-1/2 flex size-8 -translate-y-1/2 items-center justify-center rounded-full bg-black/25 text-white transition-colors hover:bg-black/45"
+            aria-label={t('carousel_prev')}
+            className="absolute left-3 top-1/2 flex size-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/25 text-white transition-colors hover:bg-black/45"
             onClick={() => go(idx - 1)}
           >
             <Icon name="chevron_left" className="size-5" />
           </button>
           <button
             type="button"
-            aria-label="next"
-            className="absolute right-3 top-1/2 flex size-8 -translate-y-1/2 items-center justify-center rounded-full bg-black/25 text-white transition-colors hover:bg-black/45"
+            aria-label={t('carousel_next')}
+            className="absolute right-3 top-1/2 flex size-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/25 text-white transition-colors hover:bg-black/45"
             onClick={() => go(idx + 1)}
           >
             <Icon name="chevron_right" className="size-5" />
+          </button>
+          <button
+            type="button"
+            aria-label={t('pause')}
+            aria-pressed={manualPaused}
+            title={t('pause')}
+            className="absolute right-3 top-3 flex size-11 items-center justify-center rounded-full bg-black/25 text-white transition-colors hover:bg-black/45"
+            onClick={() => setManualPaused((p) => !p)}
+          >
+            <Icon name={manualPaused ? 'play_arrow' : 'pause'} className="size-5" />
           </button>
           <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5">
             {slides.map((s, i) => (
               <button
                 key={slideKey(s, i)}
                 type="button"
-                aria-label={`slide ${i + 1}`}
-                className={cx('size-2 rounded-full transition-colors', i === idx ? 'bg-white' : 'bg-white/50 hover:bg-white/80')}
+                aria-label={`${t('carousel_slide')} ${i + 1}`}
+                className="flex size-11 items-center justify-center"
                 onClick={() => go(i)}
-              />
+              >
+                <span
+                  aria-hidden="true"
+                  className={cx('size-2 rounded-full transition-colors', i === idx ? 'bg-white' : 'bg-white/50')}
+                />
+              </button>
             ))}
           </div>
         </>

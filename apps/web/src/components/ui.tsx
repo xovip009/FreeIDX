@@ -4,15 +4,17 @@
  * 卡头 = 透明底 + 1px #dee2e6 下边线 + #454d55 字（.zh-card-header）；列表发丝线 border-zh-line。
  * 一律消费 globals.css @theme 令牌，勿写死色值（主题专有色 zh、lt 前缀令牌除外）。
  */
-import { Fragment, useEffect, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from 'react';
+import { Fragment, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import type { ForumNode } from '@freeidx/shared';
+import { forumIconOf, type ForumNode } from '@freeidx/shared';
 import { Icon, type IconName } from './icons';
+import { themedBg } from '../lib/asset-url';
 import { Avatar } from './Avatar';
 import { Skeleton } from './Skeleton';
 import { useForumName, useT } from '../lib/i18n';
 import { useAuthModal } from '../store/authModal';
 import { useAuth } from '../store/auth';
+import { useOverlay } from '../hooks/useOverlay';
 import ztIcon from '../assets/theme/zt.png';
 import tzIcon from '../assets/theme/tz.png';
 import userIcon from '../assets/theme/user.png';
@@ -112,6 +114,36 @@ export function LinkButton({
   );
 }
 
+/**
+ * 查询错误行（TanStack Query 失败态）：错误文案 + 「重试」按钮。
+ * P2 优化：首页/版块/搜索/主题/用户等页的 q.isError 此前只有一行红色文案、无重试入口，
+ * 失败自愈只能靠刷新整页；统一收敛到此处，点「重试」原地 refetch。
+ * 注意：NOT_FOUND 类错误由调用方先分流到 NotFoundPage，不进本组件。
+ */
+export function QueryErrorRow({
+  message,
+  onRetry,
+  retrying = false,
+  className,
+}: {
+  message?: string;
+  onRetry?: () => void;
+  retrying?: boolean;
+  className?: string;
+}) {
+  const t = useT();
+  return (
+    <div className={cx('flex flex-col items-center gap-3 px-5 py-8 text-center text-sm', className)}>
+      <p className="text-destructive">{message ?? t('operation_failed')}</p>
+      {onRetry && (
+        <Button variant="outline" size="sm" loading={retrying} loadingText={t('loading')} onClick={onRetry}>
+          {t('retry_btn')}
+        </Button>
+      )}
+    </div>
+  );
+}
+
 /** 卡片（.zh-card：白底 5px 圆角、扁平；卡头 .zh-card-header 透明底 + 1px 下边线） */
 export function Card({
   header,
@@ -166,7 +198,10 @@ export function Alert({
     info: 'bg-[rgba(0,184,216,0.12)] text-[#0f7d92]',
   };
   return (
-    <div className={cx('flex items-start gap-2 rounded-[5px] px-4 py-2.5 text-sm leading-6', toneCls[tone], className)} role="note">
+    <div
+      className={cx('flex items-start gap-2 rounded-[5px] px-4 py-2.5 text-sm leading-6', toneCls[tone], className)}
+      role={tone === 'warning' ? 'alert' : 'note'}
+    >
       {icon && <Icon name={icon} className="mt-1 size-4 shrink-0" />}
       <div className="min-w-0 flex-1 break-words">{children}</div>
     </div>
@@ -222,7 +257,7 @@ export function CardStats({ items }: { items: [ReactNode, string, (keyof typeof 
     <div className="grid grid-cols-2 gap-x-4 gap-y-4 p-4">
       {items.map(([value, label, icon]) => (
         <div key={label} className="flex items-center gap-2.5 text-sm">
-          {icon && <img src={STAT_ICON[icon]} alt="" className="w-6 shrink-0" />}
+          {icon && <img loading="lazy" decoding="async" src={STAT_ICON[icon]} alt="" className="w-6 shrink-0" />}
           <span className="min-w-0 truncate text-muted-foreground">{label}</span>
           <b className="ml-auto tabular-nums text-foreground">{value}</b>
         </div>
@@ -333,10 +368,10 @@ function SideNav({ items, ariaLabel, divider = true }: { items: SideNavItem[]; a
     <Link to={`/forum/${f.fid}`} title={fname(f)} className={itemCls(false)}>
       {iconVisible(f) &&
         (f.iconUrl ? (
-          <img src={f.iconUrl} alt="" className="size-7 shrink-0 rounded-[8px] object-contain" />
+          <img loading="lazy" decoding="async" src={f.iconUrl} alt="" className="size-7 shrink-0 rounded-[8px] object-contain" />
         ) : (
           <span className={cx(iconBox, 'bg-lt-soft text-zh-grey')} aria-hidden="true">
-            <Icon name="folder" className="size-[18px]" />
+            <Icon name={forumIconOf(fname(f))} className="size-[18px]" />
           </span>
         ))}
       {/* 版块名多语言：俄语/德语等较长时换行显示，break-words 兜底超长单词 */}
@@ -608,7 +643,7 @@ export function UserSideCard(props: {
   return (
     <section className="zh-card mb-4 overflow-hidden">
       {/* .index-siteInfo-bg：80px 背景图（bg-0.webp，cover/center） */}
-      <div className="h-[80px] w-full bg-cover bg-center" style={{ backgroundImage: 'url(/theme-light/bg-0.webp)' }} />
+      <div className="h-[80px] w-full bg-cover bg-center" style={{ backgroundImage: themedBg('/theme-light/bg-0.webp') }} />
       <div className="relative -mt-[25px] px-4 pb-4 text-center">
         <div className="flex flex-col items-center">
           <Avatar uid={me.uid} avatar={me.avatar} username={me.username} size={4} className="border-[3px] border-card bg-card" />
@@ -664,7 +699,7 @@ export function UserSideCard(props: {
 export function UserSideCardSkeleton() {
   return (
     <section className="zh-card mb-4 overflow-hidden" aria-hidden="true">
-      <div className="h-[80px] w-full bg-cover bg-center" style={{ backgroundImage: 'url(/theme-light/bg-0.webp)' }} />
+      <div className="h-[80px] w-full bg-cover bg-center" style={{ backgroundImage: themedBg('/theme-light/bg-0.webp') }} />
       <div className="relative -mt-[25px] px-4 pb-4">
         <div className="flex flex-col items-center">
           <Skeleton circle className="size-16 border-[3px] border-card" />
@@ -740,18 +775,17 @@ export function Modal({
   footer?: ReactNode;
   width?: string;
 }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  const panelRef = useRef<HTMLElement>(null);
+  useOverlay(true, onClose, panelRef);
   const t = useT();
   return (
     <div className="modal-fade fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
       <section
+        ref={panelRef}
         className={cx('modal-pop w-full overflow-hidden rounded-[5px] bg-card shadow-[0_3px_15px_rgba(90,97,105,0.1),0_2px_3px_rgba(90,97,105,0.2)]', width)}
         onClick={(e) => e.stopPropagation()}
         role="dialog"
+        aria-modal="true"
         aria-label={title}
       >
         <header className="flex items-center justify-between border-b border-zh-line px-5 py-3">

@@ -7,6 +7,8 @@ import { type Editor } from '@tiptap/react';
 import { useT } from '../lib/i18n';
 import { aiChatStream } from '../lib/api';
 import { getAiPref, saveAiPref } from '../lib/aiPref';
+import { useAuth } from '../store/auth';
+import { markdownToHtml } from './MarkdownHelper';
 import type { FrontKey } from '@freeidx/shared';
 
 export interface AiAction {
@@ -33,7 +35,7 @@ const TRANSLATE_LANGS: { value: string; key: FrontKey }[] = [
   { value: 'ru', key: 'ai_lang_ru' },
 ];
 
-/** 可选供应商（与后端 AI_PROVIDERS 对齐；label 走 ai_provider_* 词条） */
+/** 内置供应商 label 映射（与后端 AI_PROVIDERS 对齐；label 走 ai_provider_* 词条；自定义供应商直接显示配置 name） */
 const PROVIDER_IDS: { id: string; key: FrontKey }[] = [
   { id: 'tongyi', key: 'ai_provider_tongyi' },
   { id: 'deepseek', key: 'ai_provider_deepseek' },
@@ -41,6 +43,14 @@ const PROVIDER_IDS: { id: string; key: FrontKey }[] = [
   { id: 'moka', key: 'ai_provider_moka' },
   { id: 'tianshu', key: 'ai_provider_tianshu' },
 ];
+
+/** bootstrap 下发的供应商项（v2.6.1：含自定义；内置 name 为空走词条，自定义用配置 name；hasKey 禁用未配密钥项） */
+interface AiProviderItem {
+  id: string;
+  name?: string;
+  defaultModel?: string;
+  hasKey?: boolean;
+}
 
 export function AiAssistButtons({
   editor,
@@ -50,6 +60,7 @@ export function AiAssistButtons({
   provider: string;
 }) {
   const t = useT();
+  const ext = useAuth((s) => s.ext);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [showPanel, setShowPanel] = useState(false);
@@ -69,7 +80,13 @@ export function AiAssistButtons({
     };
   }, []);
 
-  const currentProvider = prefProvider || provider || 'tongyi';
+  // 供应商列表：bootstrap aiProviders（含自定义）优先；未就绪时回退内置映射（hasKey 未知按可用处理）
+  const bootProviders = (ext?.['aiProviders'] as AiProviderItem[] | undefined) ?? [];
+  const providers: AiProviderItem[] = bootProviders.length
+    ? bootProviders
+    : PROVIDER_IDS.map((b) => ({ id: b.id, hasKey: true }));
+
+  const currentProvider = prefProvider || provider || providers[0]?.id || 'tongyi';
 
   const run = async (a: AiAction) => {
     const html = editor.getHTML();
@@ -122,7 +139,9 @@ export function AiAssistButtons({
   };
 
   const insert = () => {
-    editor.commands.insertContent(aiText);
+    // AI 返回的是 Markdown 文本（含 **、#、- 等标记），必须先转规范 HTML 再插入，
+    // 否则 TipTap 把标记字符当字面文本显示（同类「Markdown 未转换」BUG，v2.6.7 修复）。
+    editor.commands.insertContent(markdownToHtml(aiText));
     setAiText('');
     setShowPanel(false);
   };
@@ -153,11 +172,15 @@ export function AiAssistButtons({
                 void saveAiPref(v);
               }}
             >
-              {PROVIDER_IDS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {t(p.key)}
-                </option>
-              ))}
+              {providers.map((p) => {
+                const builtin = PROVIDER_IDS.find((b) => b.id === p.id);
+                const label = p.name && p.name.trim() ? p.name : builtin ? t(builtin.key) : p.id;
+                return (
+                  <option key={p.id} value={p.id} disabled={p.hasKey === false}>
+                    {label}
+                  </option>
+                );
+              })}
             </select>
           </div>
           <div className="flex flex-wrap gap-1.5">

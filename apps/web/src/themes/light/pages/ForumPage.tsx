@@ -1,19 +1,20 @@
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router';
-import { CONTENT_LANG_NATIVE_NAMES, Code, GroupId, type ContentLang } from '@freeidx/shared';
+import { CONTENT_LANG_NATIVE_NAMES, Code, GroupId, forumIconOf, type ContentLang } from '@freeidx/shared';
 import { useAuth } from '../../../store/auth';
 import { useLight } from '../../../store/theme';
 import { ApiError, apiGet, modThreads } from '../../../lib/api';
 import { idParam, posInt } from '../../../lib/params';
 import { useForumName, useLocalizedName, useT } from '../../../lib/i18n';
+import { themedBg } from '../../../lib/asset-url';
 import { NotFoundPage } from './NotFoundPage';
 import { Pagination } from '../../../components/Pagination';
 import { ThreadList, type ThreadPageData } from '../../../components/ThreadList';
 import { ThreadListSkeleton } from '../../../components/ThreadListSkeleton';
 import { ContentLangBar } from '../../../components/ContentLangBar';
 import { useContentLangFilter, useContentLangMode } from '../../../store/contentLang';
-import { Alert, Card, CardTabs, CardTitle, CreateButton, HomeSideNav, Modal, SidePanel, TagBadge, TwoCol, cx } from '../../../components/ui';
+import { Alert, Card, CardTabs, CardTitle, CreateButton, HomeSideNav, Modal, QueryErrorRow, SidePanel, TagBadge, TwoCol, cx } from '../../../components/ui';
 import { RankForumHotCard } from '../../../components/rank';
 import { Avatar } from '../../../components/Avatar';
 import { Icon } from '../../../components/icons';
@@ -124,12 +125,18 @@ export function ForumPage() {
   const mods = parseModuids(forum.moduids);
   /* 置顶主题：列表首页已并入 top（服务端 threadListHandler），取前 5 条展示 */
   const topList = (q.data?.list ?? []).filter((x) => x.top > 0).slice(0, 5);
-  /** 版主可见批量操作条（前端近似口径：gid 1/2 恒可；gid 3/4 需在版块 moduids——组 allowtop 位由服务端逐条判定兜底） */
+  /**
+   * 版务可见批量操作条（C2）：优先用 bootstrap 下发的 staff_role 授权版块（权威口径）；
+   * 旧缓存 payload 尚无 modFids 时才回退到 gid 3/4 + moduids 的近似判断。
+   * 服务端逐条鉴权始终是最终闸门，这里只消除「按钮出现但点了没权限」的错觉。
+   */
+  const modFids = me?.modFids;
   const isMod =
     !!me &&
     (me.gid === GroupId.ADMIN ||
       me.gid === GroupId.SUPER_MOD ||
-      ([3, 4].includes(me.gid) && mods.includes(me.uid)));
+      !!modFids?.includes(0) ||
+      (modFids ? modFids.includes(fid) : [3, 4].includes(me.gid) && mods.includes(me.uid)));
 
   /** 执行批量动作（'open' 是 close+value=0 的 UI 别名；服务端逐条鉴权，部分失败返回实际执行数） */
   const runBatch = async () => {
@@ -186,7 +193,7 @@ export function ForumPage() {
             {me && <CreateButton fid={fid} text={t('create_new_thread')} />}
             {/* 版块统计卡（卡头带背景图） */}
             <section className="zh-card mb-4">
-              <div className="zh-card-header flex items-center gap-2 bg-[url(/theme-light/itemBg2.webp)] bg-cover bg-center px-5 py-3 text-sm font-medium">
+              <div className="zh-card-header flex items-center gap-2 bg-cover bg-center px-5 py-3 text-sm font-medium" style={{ backgroundImage: themedBg('/theme-light/itemBg2.webp') }}>
                 <Icon name="chart_bar" className="size-4" />
                 <span>{t('forum_details')}</span>
               </div>
@@ -196,7 +203,7 @@ export function ForumPage() {
                     <img src={forum.iconUrl} alt={name} className="size-10 shrink-0 rounded-full object-contain" />
                   ) : (
                     <span className="grid size-10 shrink-0 place-items-center rounded-full bg-lt-soft">
-                      <Icon name="folder" className="size-5 text-zh-grey" />
+                      <Icon name={forumIconOf(name)} className="size-5 text-zh-grey" />
                     </span>
                   )}
                   <span className="min-w-0 truncate font-medium">{name}</span>
@@ -230,7 +237,7 @@ export function ForumPage() {
               <img src={forum.iconUrl} alt={name} className="size-[4.5rem] shrink-0 rounded-full object-contain" />
             ) : (
               <span className="grid size-[4.5rem] shrink-0 place-items-center rounded-full bg-lt-soft">
-                <Icon name="folder" className="size-8 text-zh-grey" />
+                <Icon name={forumIconOf(name)} className="size-8 text-zh-grey" />
               </span>
             )}
             <div className="min-w-0 flex-1">
@@ -348,7 +355,7 @@ export function ForumPage() {
           }
           bodyClass="p-0"
         >
-          {q.isError && <p className="px-5 py-6 text-center text-sm text-destructive">{(q.error as Error).message}</p>}
+          {q.isError && <QueryErrorRow message={(q.error as Error).message} onRetry={() => void q.refetch()} retrying={q.isFetching} />}
           {/* 首次进入（无缓存页）：列表骨架 + 加载中提示，替代此前的空白卡片正文 */}
           {!q.data && q.isPending && <ThreadListSkeleton />}
           {q.data && (

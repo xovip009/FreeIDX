@@ -181,7 +181,7 @@ pnpm --filter @freeidx/api dev
 
 ## 方法 3：Cloudflare 后台可视化构建
 
-Workers & Pages → Create → **Continue with GitHub** 也能部署，但要求在 GitHub 网页手工把 D1/KV 的真实 ID 和 `SITE_URL` 填进 `apps/api/wrangler.toml`（仓库里是占位值，不改必失败），且项目名必须是 `freeidx-api`。与流水线二选一。
+Workers & Pages → Create → **Continue with GitHub** 也能部署，但要求 `apps/api/wrangler.toml` 中 D1/KV 的真实 ID 与目标 Cloudflare 账号一致（仓库里已填本项目真实 ID，不是占位值），并按需设置 `SITE_URL`；项目名必须是 `freeidx-api`。与流水线二选一。
 
 ## 🌐 自定义域名配置
 

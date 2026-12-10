@@ -418,9 +418,18 @@ describe('主题管理列表（T3-5）', () => {
     expect(list?.params).toEqual([...expectedParams, 20, 0]);
   });
 
-  it('GET：非法 create_ip（IPv6/串）不作为 0 过滤，免误命中无 IP 存量行', async () => {
+  it('GET：IPv6 create_ip 按折叠值过滤（A3），不再与非法串一样回 0', async () => {
     const { env, calls } = makeEnv();
     const res = await app.request('/api/admin/threads?create_ip=2001%3Adb8%3A%3A1', { headers: { cookie: `admin_at=${await token()}` } }, env as never);
+    expect((await jsonOf(res)).code).toBe(Code.OK);
+    const cnt = calls.find((c) => /SELECT COUNT\(\*\) AS c FROM bbs_thread/.test(c.sql));
+    expect(cnt?.sql).toContain('userip = ?');
+    expect(cnt?.params).toContain(ipToLong('2001:db8::1'));
+  });
+
+  it('GET：非法 create_ip 不作为 0 过滤，免误命中无 IP 存量行', async () => {
+    const { env, calls } = makeEnv();
+    const res = await app.request('/api/admin/threads?create_ip=not-an-ip', { headers: { cookie: `admin_at=${await token()}` } }, env as never);
     expect((await jsonOf(res)).code).toBe(Code.OK);
     const cnt = calls.find((c) => /SELECT COUNT\(\*\) AS c FROM bbs_thread/.test(c.sql));
     expect(cnt?.sql).not.toContain('userip');

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { app } from '../src/index';
-import { Code } from '@freeidx/shared';
+import { Code, PageSize } from '@freeidx/shared';
 import { fakeD1Sql, fakeKv, type SqlRule } from './helpers/fake-d1';
 import { l0Clear } from '../src/core/cache';
 
@@ -142,8 +142,138 @@ describe('只读接口集成（T1-4 DoD）', () => {
     expect((await json(await app.request('/api/threads?page=2', {}, p2.env as never))).code).toBe(Code.OK);
     const q2 = p2.calls.find((c) => /FROM bbs_thread WHERE fid IN/.test(c.sql))!;
     expect(q2.sql).toMatch(/LIMIT \? OFFSET \?/); // 编号页码真正移动窗口，修复"点第2页仍是第1页"
-    expect(q2.params).toContain(30); // THREAD_LIST size=30 → 第 2 页 OFFSET 30
+    expect(q2.params).toContain(PageSize.THREAD_LIST); // 第 2 页 OFFSET 等于当前每页条数
     expect(p2.calls.some((c) => /bbs_thread_top/.test(c.sql))).toBe(false); // 置顶仅首页并入
+  });
+
+  it('GET /api/threads/hot-favorites：静态路由不被 /api/threads/:tid 抢占', async () => {
+    const rs: SqlRule[] = [
+      { test: /FROM bbs_favorite f INNER JOIN/, rows: [
+        { tid: 2, subject: '你好世界', fid: 1, top: 0, favorites: 3 },
+      ] },
+      ...baseRules(),
+    ];
+    const { env } = envFor(rs);
+    const body = await json(await app.request('/api/threads/hot-favorites?days=30&limit=10', {}, env as never));
+    expect(body.code).toBe(Code.OK);
+    const data = body.data as { list: { tid: number; favorites: number }[]; days: number; limit: number };
+    expect(data.list.map((x) => x.tid)).toEqual([2]);
+    expect(data.list[0]!.favorites).toBe(3);
+    expect(data.days).toBe(30);
+    expect(data.limit).toBe(10);
+  });
+
+  it('GET /api/tags：按已过审主题统计全站标签，同帖重复标签只计一次', async () => {
+    const rs: SqlRule[] = [
+      { test: /SELECT tags FROM bbs_thread WHERE ok = 1 AND fid IN/, rows: [
+        { tags: 'alpha,beta' },
+        { tags: 'beta' },
+        { tags: '' },
+        { tags: null },
+      ] },
+      ...baseRules(),
+    ];
+    const { env } = envFor(rs);
+    const body = await json(await app.request('/api/tags', {}, env as never));
+    expect(body.code).toBe(Code.OK);
+    const data = body.data as { list: { name: string; count: number }[] };
+    expect(data.list).toEqual([
+      { name: 'beta', count: 2 },
+      { name: 'alpha', count: 1 },
+    ]);
+  });
+
+  it('GET /api/search：uid 作者筛选下推到 COUNT 与列表 SQL', async () => {
+    const rs: SqlRule[] = [
+      { test: /SELECT COUNT\(\*\) AS c FROM bbs_thread WHERE \(/, first: { c: 1 } },
+      {
+        test: /SELECT tid,fid,top,digest,closed,uid,username,avatar,subject[\s\S]*FROM bbs_thread WHERE \(/,
+        rows: [T2],
+      },
+      ...baseRules(),
+    ];
+    const { env, calls } = envFor(rs);
+    const body = await json(await app.request('/api/search?q=%E4%BD%A0%E5%A5%BD&range=thread&uid=2', {}, env as never));
+    expect(body.code).toBe(Code.OK);
+    expect((body.data as { total: number }).total).toBe(1);
+    const listSql = calls.find((c) => /SELECT tid,fid,top,digest,closed,uid,username,avatar,subject/.test(c.sql));
+    expect(listSql?.sql).toContain('uid = ?');
+    expect(listSql?.params).toContain(2);
+  });
+
+  it('GET /api/search：≥3 码点词走 FTS5 MATCH 候选集（标题列限定，参数不含 % LIKE）', async () => {
+    const rs: SqlRule[] = [
+      { test: /SELECT COUNT\(\*\) AS c FROM bbs_thread WHERE bbs_thread\.tid IN/, first: { c: 1 } },
+      {
+        test: /SELECT tid,fid,top,digest,closed,uid,username,avatar,subject[\s\S]*FROM bbs_thread WHERE bbs_thread\.tid IN/,
+        rows: [T2],
+      },
+      ...baseRules(),
+    ];
+    const { env, calls } = envFor(rs);
+    // 3 字中文「桌面整理」触发 trigram；URL 编码由 app.request 处理
+    const body = await json(await app.request('/api/search?q=%E6%A1%8C%E9%9D%A2%E6%95%B4%E7%90%86&range=thread', {}, env as never));
+    expect(body.code).toBe(Code.OK);
+    expect((body.data as { total: number }).total).toBe(1);
+    const cntSql = calls.find((c) => /SELECT COUNT\(\*\) AS c FROM bbs_thread WHERE bbs_thread\.tid IN/.test(c.sql));
+    expect(cntSql?.sql).toContain(`ft_thread MATCH 'subject : "桌面整理"'`);
+    expect(cntSql?.sql).not.toContain('%'); // 不走 LIKE 全表扫描
+    expect(cntSql?.params?.some((p) => typeof p === 'string' && p.includes('%'))).toBe(false);
+    /* 绑定顺序回归：FTS5 分支 matchParams=[]，params 应为 [readable fids..., okParams(uid=0)]。
+     * 历史 bug 把 okParams 放在 readable 前 → 游客 uid=0 绑进 fid IN、末位 fid 绑到 okCond.uid，
+     * 导致末位版块（如 fid=8）的主题永远搜不到。 */
+    expect(cntSql?.params?.[0]).toBe(1); // 第一个 ? 是 fid IN 的首个可读版块，不是 uid
+    expect(cntSql?.params?.at(-1)).toBe(0); // 最后一个 ? 才是 okCond 的 viewer.uid
+  });
+
+  it('GET /api/search：range=all 正文命中走 ft_post JOIN，正文侧无限定词', async () => {
+    const rs: SqlRule[] = [
+      { test: /SELECT COUNT\(\*\) AS c FROM bbs_thread WHERE \(/, first: { c: 1 } },
+      {
+        test: /SELECT tid,fid,top,digest,closed,uid,username,avatar,subject[\s\S]*FROM bbs_thread WHERE \(/,
+        rows: [T2],
+      },
+      ...baseRules(),
+    ];
+    const { env, calls } = envFor(rs);
+    const body = await json(await app.request('/api/search?q=%E6%A1%8C%E9%9D%A2%E6%95%B4%E7%90%86&range=all', {}, env as never));
+    expect(body.code).toBe(Code.OK);
+    const cntSql = calls.find((c) => /SELECT COUNT\(\*\) AS c FROM bbs_thread WHERE \(/.test(c.sql));
+    expect(cntSql?.sql).toContain('JOIN ft_post ON ft_post.rowid = p.pid');
+    expect(cntSql?.sql).toContain('p.ok = 1');
+    // 内联字面量：标题带 subject 限定、正文不带
+    expect(cntSql?.sql).toContain(`ft_thread MATCH 'subject : "桌面整理"'`);
+    expect(cntSql?.sql).toContain(`ft_post MATCH '"桌面整理"'`);
+  });
+
+  it('GET /api/search：IP 计数超限时返回 RATE_LIMITED，不执行搜索 SQL', async () => {
+    const rs: SqlRule[] = [
+      { test: /INSERT INTO bbs_rate_counter/, first: { cnt: 999 } },
+      ...baseRules(),
+    ];
+    const { env, calls } = envFor(rs);
+    const body = await json(await app.request('/api/search?q=test', {}, env as never));
+    expect(body.code).toBe(Code.RATE_LIMITED);
+    expect(calls.some((c) => /SELECT COUNT\(\*\) AS c FROM bbs_thread WHERE \(/.test(c.sql))).toBe(false);
+  });
+
+  it('GET /api/threads/2：同系列按共同标签排序并排除无关主题', async () => {
+    const rs: SqlRule[] = [
+      { test: /SELECT tid,subject,tags FROM bbs_thread WHERE tid <> \?/, rows: [
+        { tid: 1, subject: '同标签 beta', tags: 'beta' },
+        { tid: 3, subject: '单标签 alpha', tags: 'alpha' },
+        { tid: 4, subject: '无关标签', tags: 'other' },
+        { tid: 5, subject: '双标签', tags: 'alpha,beta' },
+      ] },
+      { test: /FROM bbs_thread WHERE tid = \?/, first: { ...DETAIL, tags: 'alpha,beta' } },
+      ...baseRules(),
+    ];
+    const { env } = envFor(rs);
+    const res = await app.request('/api/threads/2', {}, env as never, { waitUntil: () => {} } as never);
+    const body = await json(res);
+    expect(body.code).toBe(Code.OK);
+    const data = body.data as { series: { tid: number }[] };
+    expect(data.series.map((x) => x.tid)).toEqual([5, 3, 1]);
   });
 
   it('列表 SQL 下推审核可见性；游标取本页最后一条可见主题', async () => {

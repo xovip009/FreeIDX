@@ -1,13 +1,21 @@
 name: Deploy to Cloudflare
 
-# 生产发布：自动开通/复用 D1 与 KV，把真实 ID 只写进构建工作区（不提交），再部署单个 Worker。
-# 首次上线：手动触发并勾上 run_seed；之后只推 main（迁移在每次 push 部署前自动应用，见下）。
+# 生产发布：复用已有 D1 / KV / R2，把实测 ID 只写进构建工作区（不提交），再部署单个 Worker。
+# 资源缺失默认失败；首次上线才手动触发并勾上 allow_create_resources=true（可同时勾 run_seed）。
+# 之后推 main 即部署（迁移按"兼容型先行、破坏型延后"两阶段应用，见下），生产环境可配置审批人。
+# 回滚策略：部署前记录当前承载流量的 Worker Version ID；/healthz 验收失败自动 rollback 代码并复探。
+#   wrangler rollback 只回滚代码、不回滚 D1/KV/R2，因此破坏型迁移必须延到验收通过后才执行，
+#   否则回滚后会留下"新 schema + 旧代码"的不可服务组合（历史事故）。
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
     inputs:
+      allow_create_resources:
+        description: 允许在资源缺失时自动创建 D1 / KV / R2（默认拒绝，仅首次上线用）
+        type: boolean
+        default: false
       apply_migrations:
         description: 先应用 D1 迁移（--remote），再部署
         type: boolean
@@ -35,10 +43,13 @@ jobs:
   deploy:
     needs: ci
     runs-on: ubuntu-latest
+    # 生产环境保护：required reviewers 在仓库 Settings → Environments → production 上配置。
+    environment: production
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       SITE_URL: ${{ vars.SITE_URL }}
+      ALLOW_CREATE_RESOURCES: ${{ inputs.allow_create_resources || 'false' }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -79,7 +90,11 @@ jobs:
 
           DB=$(d1_id || true)
           if [ -z "$DB" ] || [ "$DB" = "null" ]; then
-            echo "D1 数据库 freeidx 不存在，创建中…"
+            if [ "$ALLOW_CREATE_RESOURCES" != "true" ]; then
+              echo "::error::D1 数据库 freeidx 不存在。请先手动创建，或用 workflow_dispatch 勾选 allow_create_resources=true"
+              exit 1
+            fi
+            echo "D1 数据库 freeidx 不存在（allow_create_resources=true），创建中…"
             npx wrangler d1 create freeidx </dev/null >/dev/null
             DB=$(d1_id)
           fi
@@ -87,7 +102,11 @@ jobs:
 
           KV=$(kv_id || true)
           if [ -z "$KV" ] || [ "$KV" = "null" ]; then
-            echo "KV 命名空间 freeidx-cache 不存在，创建中…"
+            if [ "$ALLOW_CREATE_RESOURCES" != "true" ]; then
+              echo "::error::KV 命名空间 freeidx-cache 不存在。请先手动创建，或用 workflow_dispatch 勾选 allow_create_resources=true"
+              exit 1
+            fi
+            echo "KV 命名空间 freeidx-cache 不存在（allow_create_resources=true），创建中…"
             npx wrangler kv namespace create freeidx-cache </dev/null >/dev/null
             KV=$(kv_id)
           fi
@@ -96,9 +115,24 @@ jobs:
           sed -i -E "s|^database_id = .*|database_id = \"$DB\"|" wrangler.toml
           sed -i -E "s|^id = .*|id = \"$KV\"|" wrangler.toml
 
-          # R2 桶同样自动开通（幂等）：桶不存在时 FILES 绑定无效，附件上传 / SEO 预渲染写入会在运行时失败。
-          # 已存在时 wrangler 返回非零，用 || true 吞掉，不影响后续步骤。
-          npx wrangler r2 bucket create freeidx-files </dev/null >/dev/null 2>&1 || true
+          # R2 桶：默认也必须已存在（FILES 绑定缺失会在运行时才暴露），仅在显式授权时创建。
+          R2_EXISTS=$(npx wrangler r2 bucket list --json 2>/dev/null | node -e '
+            let s = "";
+            process.stdin.on("data", c => s += c).on("end", () => {
+              try {
+                process.stdout.write(JSON.parse(s).some(x => x.name === "freeidx-files") ? "yes" : "no");
+              } catch {
+                process.stdout.write("no");
+              }
+            });' || true)
+          if [ "$R2_EXISTS" != "yes" ]; then
+            if [ "$ALLOW_CREATE_RESOURCES" != "true" ]; then
+              echo "::error::R2 桶 freeidx-files 不存在。请先手动创建，或用 workflow_dispatch 勾选 allow_create_resources=true"
+              exit 1
+            fi
+            echo "R2 桶 freeidx-files 不存在（allow_create_resources=true），创建中…"
+            npx wrangler r2 bucket create freeidx-files </dev/null >/dev/null
+          fi
 
           if [ -n "${SITE_URL:-}" ]; then
             # 用 bash 正则做完整锚定：case 的 * 是 glob 通配符，会放行引号/分号/空格，
@@ -115,17 +149,61 @@ jobs:
           echo "D1=$DB  KV=$KV"
           grep -E '^(database_id|id|SITE_URL) ' wrangler.toml
 
-      # 自动应用（幂等）：wrangler 只执行 d1_migrations 表里没有记录的版本，不动存量数据。
-      # 此前条件是 `if: inputs.apply_migrations`，而 push 事件里 inputs 恒为 null → 迁移永远不跑，
-      # 于是「新代码 + 旧 schema」上线：缺 0023 lang / 0025 ban_* / 0027 name_i18n 等列时，
-      # bootstrap、帖子列表、登录全都会抛 SQL 错误（前台表现为全站 Server error）。
-      # 手动触发时仍可用 apply_migrations=false 显式跳过（回滚/排查场景）。
-      - name: 应用 D1 迁移
+      # 回滚锚点：部署前记录当前承载 100% 流量的 Worker Version ID。
+      # 注意 wrangler 的参数语义：`rollback <version-id>` 的位置参数才是版本 ID，`--name` 是 Worker 名。
+      - name: 记录当前线上版本（回滚锚点）
+        id: prev_version
+        working-directory: apps/api
+        run: |
+          set -euo pipefail
+          OUT=$(npx wrangler deployments list --name freeidx-api --json 2>/dev/null || true)
+          VER=$(printf '%s' "$OUT" | node -e '
+            let s = "";
+            process.stdin.on("data", c => s += c).on("end", () => {
+              try {
+                const raw = JSON.parse(s.slice(s.indexOf("[")));
+                const list = Array.isArray(raw) ? raw : (raw.deployments ?? []);
+                const latest = list[0] ?? {};
+                const vs = latest.versions ?? [];
+                const stable = vs.find(v => Number(v.percentage) === 100) ?? vs[0];
+                process.stdout.write(String(stable?.version_id ?? ""));
+              } catch { process.stdout.write(""); }
+            });')
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          if [ -n "$VER" ]; then
+            echo "回滚锚点版本：$VER"
+          else
+            echo "::warning::未查到线上版本（首次部署？），本次 healthz 失败将无法自动回滚代码"
+          fi
+
+      # 迁移分批（关键）：wrangler 只执行 d1_migrations 表里没有记录的版本，不动存量数据。
+      #  ① 部署前：只跑"扩展型/向后兼容"迁移（加列 / 加表 / 加索引 / 幂等 UPSERT），
+      #     旧代码 + 新 schema 仍能正常服务；
+      #  ② 部署且 /healthz 验收通过后：再跑破坏型迁移（DROP TABLE / DROP COLUMN / RENAME / 删表重建）。
+      #  这样 healthz 失败时 rollback 代码不会留下"新 schema + 旧代码"的不可服务组合。
+      #  命名约定：文件名含 breaking / _drop / _rename / destructive 的迁移视为破坏型，延后执行。
+      #  手动触发时仍可用 apply_migrations=false 显式跳过（回滚/排查场景）。
+      - name: 应用兼容型 D1 迁移（部署前）
         if: ${{ github.event_name == 'push' || inputs.apply_migrations }}
         working-directory: apps/api
         run: |
-          npx wrangler d1 migrations list freeidx --remote || true
-          npx wrangler d1 migrations apply freeidx --remote
+          set -euo pipefail
+          SAFE_DIR=$(mktemp -d ./migrations-safe-XXXXXX)
+          trap 'rm -rf "$SAFE_DIR" wrangler.safe.toml' EXIT
+          cp migrations/*.sql "$SAFE_DIR"/
+          for f in "$SAFE_DIR"/*.sql; do
+            case "$(basename "$f")" in
+              *breaking*|*_drop*|*_rename*|*destructive*) rm -f "$f" ;;
+            esac
+          done
+          cp wrangler.toml wrangler.safe.toml
+          # migrations_dir 必须写在 [[d1_databases]] 块内（顶层写会被 wrangler 忽略）
+          SAFE_BASE=$(basename "$SAFE_DIR")
+          sed -i -E "s|^(database_name = .*)|migrations_dir = \"$SAFE_BASE\"\n\1|" wrangler.safe.toml
+          grep -A3 '\[\[d1_databases\]\]' wrangler.safe.toml
+          echo "兼容型迁移目录 $(basename "$SAFE_DIR")：$(find "$SAFE_DIR" -name '*.sql' | wc -l) 个文件"
+          npx wrangler d1 migrations list freeidx --remote -c wrangler.safe.toml || true
+          npx wrangler d1 migrations apply freeidx --remote -c wrangler.safe.toml
 
       - name: 导入种子数据
         if: ${{ inputs.run_seed }}
@@ -136,6 +214,7 @@ jobs:
       - name: 配置 R2 生命周期（tmp/ 前缀 1 天后过期）
         working-directory: apps/api
         run: |
+          set -euo pipefail
           # 临时附件（上传但未提交）由 Worker 每小时档 GC（先删对象再删行）；
           # 桶上生命周期规则是最终兜底：即使 worker GC 因额度/异常没跑到，对象也不会永久残留。
           # 权限需 API Token 含 Workers R2 Storage Write；失败只告警，不阻断发布。
@@ -152,17 +231,104 @@ jobs:
           VITE_TURNSTILE_SITEKEY: ${{ vars.TURNSTILE_SITEKEY }}
 
       - name: 部署 Worker（含前端静态资源）
+        id: deploy
         working-directory: apps/api
-        run: npx wrangler deploy
+        run: |
+          set -euo pipefail
+          npx wrangler deploy 2>&1 | tee deploy-output.txt
+          # 验收地址优先用仓库 Variable SITE_URL；未设置时取 wrangler 输出的 workers.dev 地址，不硬编码域名。
+          if [ -n "${SITE_URL:-}" ]; then
+            echo "health_url=$SITE_URL" >> "$GITHUB_OUTPUT"
+          else
+            URL=$(grep -oE 'https://[A-Za-z0-9._-]+\.workers\.dev' deploy-output.txt | head -n 1 || true)
+            echo "health_url=$URL" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 部署后验收：/healthz 直接探测 D1/KV/R2 三个 binding，degraded 时返回 503；
+      # curl -f 对 4xx/5xx 直接失败，再加 status=ok 断言，任何一项不满足都让本次部署失败。
+      # 失败时自动回滚到部署前记录的 Worker Version，并复探；破坏型迁移因此尚未执行。
+      - name: 验收 /healthz（失败自动回滚）
+        id: healthz
+        env:
+          PREV_VERSION: ${{ steps.prev_version.outputs.version }}
+        run: |
+          # 此步刻意不开 -e：healthz 失败需进入下方回滚分支，退出码由显式判定控制；
+          # pipefail 保留，避免探测管道内前段失败被吞成成功。
+          set -uo pipefail
+          URL="${{ steps.deploy.outputs.health_url }}"
+          [ -n "$URL" ] || { echo "::error::无法确定验收地址（SITE_URL 未设置且 wrangler deploy 未输出 workers.dev URL）"; exit 1; }
+
+          probe() {
+            local body
+            body=$(curl -fsS --retry 5 --retry-delay 2 --max-time 30 "$URL/healthz") || return 1
+            echo "healthz: $body"
+            printf '%s' "$body" | node -e '
+              let s = "";
+              process.stdin.on("data", c => s += c).on("end", () => {
+                try {
+                  const j = JSON.parse(s);
+                  if (j.status !== "ok") {
+                    console.error("::error::/healthz status=" + j.status);
+                    process.exit(1);
+                  }
+                  console.log("验收通过：status=ok");
+                } catch (e) {
+                  console.error("::error::/healthz 返回非 JSON：" + String(e));
+                  process.exit(1);
+                }
+              });' || return 1
+          }
+
+          if probe; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "::error::/healthz 验收失败，开始自动回滚代码"
+          if [ -z "${PREV_VERSION:-}" ]; then
+            echo "::error::无上一版本 ID，无法自动回滚（首次部署？请到 Cloudflare Dashboard 手动回滚）"
+            exit 1
+          fi
+          # `rollback <version-id>` 只回滚 Worker 代码，不动 D1/KV/R2；--name 是 Worker 名而非版本 ID。
+          if ! npx wrangler rollback "$PREV_VERSION" --name freeidx-api -m "auto rollback: healthz failed" -y; then
+            echo "::error::回滚命令失败，请立即到 Cloudflare Dashboard → Workers → freeidx-api → Deployments 手动回滚到 $PREV_VERSION"
+            exit 1
+          fi
+          echo "已回滚到 $PREV_VERSION，重新探测 /healthz…"
+          sleep 5
+          if probe; then
+            echo "::warning::代码已回滚到 $PREV_VERSION 且 /healthz 恢复；本次部署判定失败，破坏型迁移未执行"
+          else
+            echo "::error::回滚后 /healthz 仍失败，请人工介入"
+          fi
+          exit 1
+
+      # 只有在部署 + 验收都成功后才执行破坏型迁移（此时代码已是新版，新旧 schema 都不会共存于失败回滚路径）。
+      - name: 应用破坏型 D1 迁移（部署验收后）
+        if: ${{ steps.healthz.outputs.ok == 'true' && (github.event_name == 'push' || inputs.apply_migrations) }}
+        working-directory: apps/api
+        run: |
+          set -euo pipefail
+          npx wrangler d1 migrations list freeidx --remote || true
+          npx wrangler d1 migrations apply freeidx --remote
+
+      # 终态 schema 校验：迁移"执行成功"不等于"终态正确"，用 sqlite_master 与 schema.sql 快照逐对象比对。
+      # 必须在破坏型迁移之后跑，否则会把"尚未应用的终态"误判为不一致。
+      - name: 校验远端 schema
+        if: ${{ steps.healthz.outputs.ok == 'true' }}
+        working-directory: apps/api
+        run: node scripts/schema.mjs check-remote
 
       - name: 写入运行摘要
         if: ${{ !cancelled() }}
         run: |
+          set -euo pipefail
           {
             echo "## 部署完成"
             echo ""
             echo "- 站点：${SITE_URL:-https://freeidx-api.<你的子域>.workers.dev}"
-            echo "- D1/KV ID 由本次构建解析并回填，仓库里保持占位值"
+            echo "- D1/KV ID：仓库内已是真实 ID；仅 allow_create_resources=true 时按实测结果回填构建副本"
+            echo "- 回滚锚点：部署前版本 ${{ steps.prev_version.outputs.version || '（无，首次部署）' }}；healthz 失败会自动 rollback 代码并复探（D1/KV/R2 不回滚）"
             echo "- 运行时密钥（JWT_SECRET / ADMIN_JWT_SECRET / TURNSTILE_SECRET / SECRETS_MASTER_KEY）在 Cloudflare 后台该 Worker 的 Settings → Variables and secrets 里配，本流水线不覆盖；GitHub 仓库 Secrets 里加它们是无效的"
             echo "- SECRETS_MASTER_KEY 可选：不配（或值非法）时自动用 JWT_SECRET 派生加密密钥，邮箱密码可直接保存；配置独立密钥时轮换 JWT_SECRET 才不会影响已存密码"
           } >> "$GITHUB_STEP_SUMMARY"

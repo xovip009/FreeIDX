@@ -1,5 +1,5 @@
 /**
- * T2-1 单测：md5 正确性（RFC 1321 向量）、PBKDF2 新旧格式校验、待升级标记、同请求 CPU <8ms（DoD）。
+ * T2-1 单测：md5 正确性（RFC 1321 向量）、PBKDF2 新旧格式校验、待升级标记、成本量级回归（A6(a)）。
  */
 import { describe, expect, it } from 'vitest';
 import { md5Hex } from '@freeidx/shared';
@@ -74,29 +74,35 @@ describe('存量 md5(前端md5(明文)+salt) 兼容链路（§8.4 迁移轨）',
   });
 });
 
-describe('S1 预算 DoD：同请求 CPU <8ms', () => {
-  it('2 万次迭代 hash 与 verify 最快次数均 <8ms', async () => {
-    // 取多次运行的最快值：单次冷调用含 WebCrypto importKey / JIT 预热，且在并行 turbo 下易被调度停顿污染，
-    // 并非 20k 迭代的固有成本。本 DoD 度量的是固有 CPU 成本上界（迭代数不变、阈值仍 <8ms），故取最快更贴合“最快次数”原意，且不放宽预算门。
+describe('S1 预算 DoD：PBKDF2 成本量级回归', () => {
+  it('迭代数 ≥210k，hash 与 verify 中位数均 <1000ms', async () => {
+    // A6(a)：迭代数从 20k 上调到 210k（本机实测：20k≈8ms / 210k≈92ms / 600k≈237ms）。
+    // 多次采样取**中位数**：单次冷调用含 WebCrypto importKey / JIT 预热，并行 turbo 下易被调度停顿污染。
+    // 上限放宽到 1000ms 是为了容纳 CI 并行噪声（20k 时实测独占 8ms→并行 48ms，约 6×）；
+    // 真正守住「不得把迭代数悄悄降回去」的是下面的常量断言——量级回归（如 210k→2k）仍会被捕获。
+    expect(PBKDF2_ITERATIONS).toBeGreaterThanOrEqual(210_000);
     const samples = 5;
+    const median = (arr: number[]) => arr.slice().sort((a, b) => a - b)[Math.floor(arr.length / 2)]!;
     // 预热一次（不计入），排除一次性初始化
     await hashPassword('clientHashValue');
-    let hashMs = Infinity;
+    const hashTimes: number[] = [];
     for (let i = 0; i < samples; i++) {
       const t = performance.now();
       await hashPassword('clientHashValue');
-      hashMs = Math.min(hashMs, performance.now() - t);
+      hashTimes.push(performance.now() - t);
     }
     const stored = await hashPassword('clientHashValue');
     await verifyClientPassword('clientHashValue', stored, 'salt');
-    let verifyMs = Infinity;
+    const verifyTimes: number[] = [];
     for (let i = 0; i < samples; i++) {
       const t = performance.now();
       await verifyClientPassword('clientHashValue', stored, 'salt');
-      verifyMs = Math.min(verifyMs, performance.now() - t);
+      verifyTimes.push(performance.now() - t);
     }
-    console.log(`PBKDF2@${PBKDF2_ITERATIONS}: hash=${hashMs.toFixed(2)}ms verify=${verifyMs.toFixed(2)}ms (best-of-${samples})`);
-    expect(hashMs).toBeLessThan(8);
-    expect(verifyMs).toBeLessThan(8);
+    const hashMs = median(hashTimes);
+    const verifyMs = median(verifyTimes);
+    console.log(`PBKDF2@${PBKDF2_ITERATIONS}: hash=${hashMs.toFixed(2)}ms verify=${verifyMs.toFixed(2)}ms (median-of-${samples})`);
+    expect(hashMs).toBeLessThan(1000);
+    expect(verifyMs).toBeLessThan(1000);
   });
 });
