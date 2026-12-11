@@ -339,11 +339,19 @@ export function headContribution(meta: PageMeta): void {
   meta.og['og:type'] = meta.kind === 'thread' ? 'article' : meta.kind === 'user' ? 'profile' : 'website';
   const e = meta.entity;
   if (meta.kind === 'index') {
+    /* B1 站点搜索框（sitelinks searchbox）：WebSite 挂 SearchAction，
+     * target 指向站内搜索页；query-input 用 required name=search_term_string 标准语法。 */
+    const searchTarget = `${meta.canonical.replace(/\/$/, '')}/search?q={search_term_string}`;
     meta.jsonLd.push({
       '@context': 'https://schema.org',
       '@type': 'WebSite',
       name: meta.title,
       url: meta.canonical,
+      potentialAction: {
+        '@type': 'SearchAction',
+        target: searchTarget,
+        'query-input': 'required name=search_term_string',
+      },
     });
   } else if (meta.kind === 'thread' && e?.tid) {
     /* B4 增强：DiscussionForumPosting 补 author/interactionStatistic（评论数），
@@ -405,6 +413,18 @@ export function headContribution(meta: PageMeta): void {
           name: s.name,
           text: s.text,
         })),
+      });
+    }
+    /* A1 视频结构化：正文里识别出的内嵌视频，逐个输出 VideoObject。
+     * 候选由 seo core/generate 在脱敏后的写时定稿 HTML 上提取后经 entity 透传；
+     * embedUrl（平台播放器）与 contentUrl（直链文件）互斥，不虚构缩略图/时长/上传日期。 */
+    for (const v of e?.video ?? []) {
+      meta.jsonLd.push({
+        '@context': 'https://schema.org',
+        '@type': 'VideoObject',
+        name: v.name,
+        ...(v.embedUrl ? { embedUrl: v.embedUrl } : {}),
+        ...(v.contentUrl ? { contentUrl: v.contentUrl } : {}),
       });
     }
   } else if (meta.kind === 'forum' && e?.fid !== undefined) {

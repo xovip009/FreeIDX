@@ -26,6 +26,7 @@ import { cursorCond, shallowOffset } from '../../core/db/paginate';
 import { planFtsSearch } from '../../core/search-fts';
 import { loadHotKeywords, recordSearchKeyword } from '../../core/search-hot';
 import { loadSimilarCandidates, SIMILAR_RESULT_LIMIT } from '../../core/search-similar';
+import { isPinyinQuery, suggestByPinyin } from '../../core/search-pinyin';
 import { suggestSimilarWords } from '@freeidx/shared';
 import {
   canDeletePost,
@@ -514,12 +515,16 @@ export function threadRoutes(): Hono<ReadEnv> {
     const readable = readableFids(ctx, forumlist);
     /* 内容语言筛选：与列表同一口径（站点未开启时忽略参数；all/非法值 = 不过滤） */
     const lang = Number(setting.contentLang) > 0 ? normalizeContentLang(c.req.query('lang')) || undefined : undefined;
-    /* A1 相似词：零结果时计算，候选来自热搜词 + 可读版块标签词云，L2 缓存，
-     * 纯函数编辑距离排序。fail-open 由加载器内部保证。user 档同样给热搜词相近建议。 */
+    /* A1 相似词：零结果时计算，候选来自热搜词 + 可读版块标签词云，L2 缓存。
+     * 先按编辑距离（错别字），拼音 query（如 gongju/gj）再按全拼/首字母补齐。
+     * 纯函数排序，fail-open 由加载器内部保证。user 档同样给热搜词相近建议。 */
     const similarFor = async (): Promise<string[]> => {
       if ([...q].length < 2) return [];
       const candidates = await loadSimilarCandidates(db, cache, readable, now());
-      return suggestSimilarWords(q, candidates, SIMILAR_RESULT_LIMIT);
+      const byEdit = suggestSimilarWords(q, candidates, SIMILAR_RESULT_LIMIT);
+      if (byEdit.length >= SIMILAR_RESULT_LIMIT || !isPinyinQuery(q)) return byEdit;
+      const byPinyin = suggestByPinyin(q, candidates, SIMILAR_RESULT_LIMIT - byEdit.length);
+      return [...byEdit, ...byPinyin.filter((w) => !byEdit.includes(w))].slice(0, SIMILAR_RESULT_LIMIT);
     };
     const empty = { keyword: q, range, list: [] as ThreadListItem[], users: [] as SearchUserHit[], page, size, total: 0, totalPage: 1, similar: [] as string[] };
     if (!q) return ok(c, 'ok', { data: empty });

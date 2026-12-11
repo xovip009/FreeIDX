@@ -4,7 +4,7 @@
  */
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import { AVAILABLE_LOCALES, DEFAULT_LOCALE, localizedSetting, siteDescriptionOf, siteTitleOf } from '@freeidx/shared';
+import { AVAILABLE_LOCALES, DEFAULT_LOCALE, localizedSetting, shellWebsiteJsonLd, siteDescriptionOf, siteTitleOf } from '@freeidx/shared';
 import type { Env } from './types/env';
 import { D1b } from './core/db';
 import { Cache } from './core/cache';
@@ -478,13 +478,10 @@ async function injectShell(
      * BreadcrumbList；人类深链落壳页时只补站点级 WebSite 一条——不写死 canonical（见上方说明），
      * 故此处亦不带 url（搜索引擎据页面实际 URL 解析，避免把深链收敛到首页）。
      * 与爬虫侧 headContribution 的 WebSite 同形，保持两边结构化数据口径一致。 */
-    const jsonLdHtml = site
-      ? `<script type="application/ld+json">${JSON.stringify({
-          '@context': 'https://schema.org',
-          '@type': 'WebSite',
-          name: site.title,
-          description: site.description || undefined,
-        }).replace(/</g, '\\u003c')}</script>`
+    /* B1：壳页 WebSite 挂 SearchAction（相对 target，不写死域名，避免深链收敛到首页）。 */
+    const shellLd = shellWebsiteJsonLd(site);
+    const jsonLdHtml = shellLd
+      ? `<script type="application/ld+json">${JSON.stringify(shellLd).replace(/</g, '\\u003c')}</script>`
       : '';
     const metaHtml = site
       ? [

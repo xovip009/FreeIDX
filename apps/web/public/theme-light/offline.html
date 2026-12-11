@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-cn">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <title>离线 · FreeIDX</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex; align-items: center; justify-content: center;
+      min-height: 100dvh; padding: 24px;
+      font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: #f5f7fa; color: #1f2937;
+      -webkit-text-size-adjust: 100%;
+    }
+    @media (prefers-color-scheme: dark) {
+      body { background: #0f172a; color: #e5e7eb; }
+      .card { background: #1e293b !important; box-shadow: none !important; }
+      .btn { background: #2563eb !important; }
+    }
+    .card {
+      width: 100%; max-width: 420px; padding: 40px 32px; text-align: center;
+      background: #fff; border-radius: 16px; box-shadow: 0 8px 32px rgba(15, 23, 42, .08);
+    }
+    .icon { width: 64px; height: 64px; margin: 0 auto 20px; opacity: .85; }
+    h1 { font-size: 22px; margin: 0 0 12px; font-weight: 650; }
+    p { font-size: 15px; line-height: 1.7; margin: 0 0 28px; color: #6b7280; }
+    @media (prefers-color-scheme: dark) { p { color: #9ca3af; } }
+    .en { display: block; font-size: 13px; margin-top: 8px; opacity: .75; }
+    .btn {
+      display: inline-block; min-width: 140px; padding: 12px 24px; margin: 4px;
+      border: 0; border-radius: 10px; background: #1d4ed8; color: #fff;
+      font-size: 15px; font-weight: 600; cursor: pointer; text-decoration: none;
+    }
+    .btn:focus-visible { outline: 3px solid #60a5fa; outline-offset: 2px; }
+    .btn.secondary { background: transparent; color: #1d4ed8; border: 1px solid #cbd5e1; }
+    @media (prefers-color-scheme: dark) {
+      .btn.secondary { color: #93c5fd; border-color: #475569; }
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M2 8.8A15.9 15.9 0 0 1 22 8.8"></path>
+      <path d="M5 12.4a11 11 0 0 1 14 0"></path>
+      <path d="M8.5 16a6 6 0 0 1 7 0"></path>
+      <circle cx="12" cy="20" r="1" fill="#1d4ed8"></circle>
+      <path d="M3 3l18 18" stroke="#ef4444" stroke-width="2"></path>
+    </svg>
+    <h1>当前处于离线状态<span class="en">You are offline</span></h1>
+    <p>
+      无法连接到 FreeIDX，请检查网络后重试。已访问过的内容在离线时仍可查看。
+      <span class="en">Can't reach FreeIDX. Check your connection and retry. Pages you've visited remain available offline.</span>
+    </p>
+    <button class="btn" id="retry" type="button">重新加载<span class="en" style="display:inline;margin:0 0 0 6px">Retry</span></button>
+    <a class="btn secondary" href="/">返回首页<span class="en" style="display:inline;margin:0 0 0 6px">Home</span></a>
+  </main>
+  <script>
+    document.getElementById('retry').addEventListener('click', function () { location.reload(); });
+  </script>
+</body>
+</html>

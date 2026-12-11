@@ -23,10 +23,14 @@
  * UI 自检守望：页面每 2s 通过 postMessage 送心跳（含最后步骤面包屑与构建指纹）。
  * 本线程独立于页面主线程，即使页面被同步长任务占满仍能定时检查并向 /api/diag 上报。
  */
-const VERSION = 'freeidx-v2.9.58';
+const VERSION = 'freeidx-v2.9.60';
 const STATIC_CACHE = 'freeidx-static';
 const STATIC_MAX = 120;
 const SHELL = ['/', '/manifest.webmanifest'];
+// B1 离线兜底页：放 /theme-light/ 下由 assets 层直接应答（根路径会被 Worker SPA 路由接走）；
+// 用无扩展名路径——Cloudflare Assets 会把 *.html 307 到去扩展名路径，直接用它避免多一次重定向。
+// 与导航桶同版本预缓存，断网且目标未被缓存时展示明确提示（而非静默跳首页）
+const OFFLINE_URL = '/theme-light/offline';
 const STATIC_PREFIX = ['/assets/', '/fonts/', '/emoicon/', '/avatars/', '/theme-light/'];
 
 /** 静态桶条目数封顶：从最旧开始淘汰，保留最近 STATIC_MAX 个资源 */
@@ -41,7 +45,12 @@ self.addEventListener('install', (e) => {
   e.waitUntil(
     caches
       .open(VERSION)
-      .then((c) => c.addAll(SHELL).catch(() => {})) // addAll 任一失败回退：SHELL 都是存在资源，兜底防单点失败
+      .then(async (c) => {
+        // addAll 任一失败回退：SHELL 都是存在资源，兜底防单点失败
+        await c.addAll(SHELL).catch(() => {});
+        // B1：离线兜底页单独 add（失败不影响 SHELL 预缓存），离线时用于明确提示
+        await c.add(OFFLINE_URL).catch(() => {});
+      })
       // B4：预建静态桶，避免首屏 cache-first 首次遍历时与导航桶争用同名缓存
       .then(() => caches.open(STATIC_CACHE))
       .then(() => self.skipWaiting()),
@@ -77,7 +86,12 @@ self.addEventListener('fetch', (e) => {
           }
           return res;
         })
-        .catch(() => caches.match(req).then((hit) => hit || caches.match('/'))),
+        // B1：离线优先级——命中该页缓存 → 离线兜底页 → 首页（最坏兜底，兼容旧缓存无 offline 页的情况）
+        .catch(async () =>
+          (await caches.match(req)) ||
+          (await caches.match(OFFLINE_URL)) ||
+          (await caches.match('/')),
+        ),
     );
     return;
   }

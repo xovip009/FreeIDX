@@ -37,3 +37,9 @@ apps/dist-worker/
 
 # 本地临时校验/解压残留
 .tmp-*/
+
+# GitHub API 推送脚本的断点续传缓存（git 通道被代理拦截时使用）
+.git-api-cache*.json
+
+# Wrangler 部署临时目录
+apps/api/.wrangler/

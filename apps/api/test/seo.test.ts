@@ -377,6 +377,11 @@ describe('爬虫预渲染分发（§16.1 核心管线）', () => {
     expect(html).toContain('<title>FreeIDX - b</title>');
     expect(html).toContain('<meta name="description" content="b">');
     expect(html).toContain('<meta property="og:title" content="FreeIDX - b">');
+    /* B1：壳页 WebSite 带站点搜索框（相对 target，不写死域名避免深链收敛到首页） */
+    expect(html).toContain('"@type":"SearchAction"');
+    expect(html).toContain('/search?q={search_term_string}');
+    expect(html).toContain('required name=search_term_string');
+    expect(html).not.toContain('"url":'); // 壳页不写死 canonical/url
   });
 
   it('列表分页 page>1 兜底页带 noindex（§16.2 保底）', async () => {

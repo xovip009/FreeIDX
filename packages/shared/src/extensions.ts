@@ -77,6 +77,8 @@ export interface PageMeta {
     /** C1 富媒体结构化数据：主题正文里识别出的 FAQ 问答 / HowTo 步骤（seo 插件输出对应 JSON-LD） */
     faq?: { name: string; text: string }[];
     howTo?: { name: string; text: string }[];
+    /** A1 视频结构化：正文里识别出的视频（seo 插件输出 VideoObject JSON-LD） */
+    video?: { name: string; embedUrl?: string; contentUrl?: string }[];
   };
 }
 

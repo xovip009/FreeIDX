@@ -168,18 +168,6 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 
 > `SECRETS_MASTER_KEY` is **optional**. When it is absent (or malformed) the app derives a 32-byte key from the required `JWT_SECRET` via SHA-256, so email works out of the box; when present it takes priority (use it to keep mailbox credentials separated from the login key). Accepted formats: base64 of exactly 32 bytes (44 chars) or 64-char hex; anything else is ignored and the derived key is used. **Note**: with the derived key, rotating `JWT_SECRET` makes stored SMTP passwords undecryptable (re-enter them), and once passwords are saved do not change the key. No Node.js? Generate one in the browser console (F12): `btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))`.
 
-#### Step 5: Stay Up to Date
-
-Your fork ships with `.github/workflows/sync-upstream.yml`. Once Actions are enabled, it runs daily and requires **no extra secrets** beyond the two Cloudflare ones:
-
-- Fast-forwards your `main` (and tags) to the upstream `FreeIDX/FreeIDX` `main` — upstream is fetched anonymously since it's public;
-- Pushes the update and triggers the deploy workflow automatically, so your site follows upstream releases within a day;
-- Turns **red** in the Actions tab if your `main` has diverged from upstream (e.g. you committed to it directly) — resolve the conflict once, or keep private customizations on a separate branch and leave `main` untouched.
-
-Need an update right now? Go to **Actions → Sync Upstream → Run workflow**, or click **Sync fork** on your repository's code page. Either path deploys automatically.
-
-> Note: GitHub disables scheduled workflows after 60 days without repository activity. If your fork stays quiet for a long stretch, run **Sync Upstream** manually once to re-arm the schedule. Private/customized forks should disable or delete this workflow and sync manually.
-
 ### Method 2: Local Development
 
 ```bash

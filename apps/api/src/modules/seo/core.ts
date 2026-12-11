@@ -10,6 +10,7 @@ import {
   SITE_DESC_MAX,
   clipText,
   extractRichResults,
+  extractVideoObjects,
   forumNameOf,
   localizedSetting,
   normForumNameI18n,
@@ -207,7 +208,8 @@ async function buildFallback(
       ? redactPaidBlocks(first?.message_fmt ?? '')
       : stripPaidMarkers(first?.message_fmt ?? '');
     const rich = extractRichResults(contentHtml);
-    const meta = newPageMeta('thread', rt, setting, { tid, seoTitle: th.subject, lastDate: th.create_date, username: th.username, posts: th.posts, forumName, faq: rich.faq, howTo: rich.howTo });
+    const videos = extractVideoObjects(contentHtml, th.subject);
+    const meta = newPageMeta('thread', rt, setting, { tid, seoTitle: th.subject, lastDate: th.create_date, username: th.username, posts: th.posts, forumName, faq: rich.faq, howTo: rich.howTo, video: videos });
     const body =
       `<main><article><h1>${escAttr(th.subject)}</h1>` +
       `<p>${escAttr(t('seo.author', { name: th.username }))} · <time datetime="${new Date(th.create_date * 1000).toISOString()}">` +

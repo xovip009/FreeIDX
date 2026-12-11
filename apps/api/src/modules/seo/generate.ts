@@ -10,7 +10,7 @@ import type { D1b } from '../../core/db';
 import type { Cache } from '../../core/cache';
 import type { Env } from '../../types/env';
 import { loadForumlist, loadSetting } from '../../core/loaders';
-import { extractRichResults, forumNameOf, normForumNameI18n } from '@freeidx/shared';
+import { extractRichResults, extractVideoObjects, forumNameOf, normForumNameI18n } from '@freeidx/shared';
 import { createApiT } from '../../core/i18n';
 import { getExtensions } from '../../core/extensions';
 import { escAttr } from '../../core/fmt';
@@ -77,6 +77,8 @@ export async function generateThreadSeoHtml(deps: SeoDeps, tid: number): Promise
       : stripPaidMarkers(first?.message_fmt ?? '');
     // C1：在脱敏后的正文上提取 FAQ/HowTo，确保付费段内容不进入结构化数据
     const rich = extractRichResults(contentHtml);
+    // A1：同口径提取视频，输出 VideoObject（付费段已脱敏）
+    const videos = extractVideoObjects(contentHtml, th.subject);
     const meta = newPageMeta('thread', canonical, setting, {
       tid,
       seoTitle: th.subject,
@@ -86,6 +88,7 @@ export async function generateThreadSeoHtml(deps: SeoDeps, tid: number): Promise
       forumName,
       faq: rich.faq,
       howTo: rich.howTo,
+      video: videos,
     });
 
     // 契约⑤：插件（seo）贡献 OG/JSON-LD/head 片段，核心保底 title/canonical 已在 renderFallbackHtml 输出

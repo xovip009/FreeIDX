@@ -2,7 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import { newPageMeta } from '../src/modules/seo/core';
 import { headContribution } from '../src/extensions/seo';
-import type { SiteSetting } from '@freeidx/shared';
+import { shellWebsiteJsonLd, type SiteSetting } from '@freeidx/shared';
 
 const SETTING = { lang: 'zh-cn', sitename: 'FreeIDX' } as SiteSetting;
 
@@ -55,5 +55,97 @@ describe('C1 FAQ/HowTo JSON-LD 输出', () => {
     const meta = threadMeta({ faq: [{ name: '一个问题？', text: '答' }] });
     headContribution(meta);
     expect(meta.jsonLd.some((x) => x['@type'] === 'FAQPage')).toBe(false);
+  });
+});
+
+describe('A1 VideoObject JSON-LD 输出', () => {
+  it('entity.video 的每个视频各输出一个 VideoObject，embedUrl 正确', () => {
+    const meta = threadMeta({
+      video: [
+        { name: '教学', embedUrl: 'https://player.bilibili.com/player.html?bvid=BV1xx411c7mD' },
+        { name: '演示', embedUrl: 'https://www.youtube.com/embed/abc123XYZ09' },
+      ],
+    });
+    headContribution(meta);
+    const nodes = meta.jsonLd.filter((x) => x['@type'] === 'VideoObject');
+    expect(nodes).toHaveLength(2);
+    expect(nodes[0]?.name).toBe('教学');
+    expect(nodes[0]?.embedUrl).toBe('https://player.bilibili.com/player.html?bvid=BV1xx411c7mD');
+    expect(nodes[1]?.embedUrl).toBe('https://www.youtube.com/embed/abc123XYZ09');
+  });
+
+  it('直链视频输出 contentUrl 且不含 embedUrl / 虚构字段', () => {
+    const meta = threadMeta({ video: [{ name: '文件', contentUrl: 'https://cdn.example.com/a.mp4' }] });
+    headContribution(meta);
+    const node = meta.jsonLd.find((x) => x['@type'] === 'VideoObject') as Record<string, unknown>;
+    expect(node.contentUrl).toBe('https://cdn.example.com/a.mp4');
+    expect(node.embedUrl).toBeUndefined();
+    expect(node.uploadDate).toBeUndefined();
+    expect(node.thumbnailUrl).toBeUndefined();
+  });
+
+  it('无 video 字段时不输出 VideoObject（默认文章页不变）', () => {
+    const meta = threadMeta({});
+    headContribution(meta);
+    expect(meta.jsonLd.some((x) => x['@type'] === 'VideoObject')).toBe(false);
+  });
+});
+
+describe('B1 WebSite SearchAction JSON-LD 输出', () => {
+  function indexMeta(canonical = 'https://example.com/') {
+    return newPageMeta('index', canonical, SETTING);
+  }
+
+  it('首页 WebSite 节点带 SearchAction，target 指向站内搜索', () => {
+    const meta = indexMeta('https://example.com/');
+    headContribution(meta);
+    const site = meta.jsonLd.find((x) => x['@type'] === 'WebSite') as Record<string, unknown>;
+    expect(site).toBeDefined();
+    const action = site.potentialAction as Record<string, unknown>;
+    expect(action['@type']).toBe('SearchAction');
+    expect(action.target).toBe('https://example.com/search?q={search_term_string}');
+    expect(action['query-input']).toBe('required name=search_term_string');
+  });
+
+  it('canonical 无尾斜杠时 target 仍正确（不产生双斜杠）', () => {
+    const meta = indexMeta('https://xskjidx.555118.xyz');
+    headContribution(meta);
+    const site = meta.jsonLd.find((x) => x['@type'] === 'WebSite') as Record<string, unknown>;
+    const action = site.potentialAction as Record<string, unknown>;
+    expect(action.target).toBe('https://xskjidx.555118.xyz/search?q={search_term_string}');
+  });
+
+  it('非首页不输出 SearchAction', () => {
+    const meta = threadMeta({});
+    headContribution(meta);
+    const withAction = meta.jsonLd.filter(
+      (x) => (x.potentialAction as Record<string, unknown> | undefined)?.['@type'] === 'SearchAction',
+    );
+    expect(withAction).toHaveLength(0);
+  });
+});
+
+describe('B1 壳页 WebSite SearchAction（相对 target，不写死域名）', () => {
+  it('壳页 WebSite 带 SearchAction 且 target 为相对路径', () => {
+    const ld = shellWebsiteJsonLd({ title: 'FreeIDX', description: '论坛' }) as Record<string, unknown>;
+    expect(ld['@type']).toBe('WebSite');
+    expect(ld.name).toBe('FreeIDX');
+    expect(ld.description).toBe('论坛');
+    const action = ld.potentialAction as Record<string, unknown>;
+    expect(action['@type']).toBe('SearchAction');
+    expect(action.target).toBe('/search?q={search_term_string}');
+    expect(action['query-input']).toBe('required name=search_term_string');
+    expect(ld.url).toBeUndefined(); // 壳页服务深链，不写死 canonical
+  });
+
+  it('无描述时不输出空 description；无站点信息返回 null', () => {
+    const ld = shellWebsiteJsonLd({ title: 'FreeIDX' }) as Record<string, unknown>;
+    expect(ld.description).toBeUndefined();
+    expect(shellWebsiteJsonLd(null)).toBeNull();
+    expect(shellWebsiteJsonLd({ title: '' })).toBeNull();
+  });
+
+  it('确定性：同输入同输出', () => {
+    expect(shellWebsiteJsonLd({ title: 'X' })).toEqual(shellWebsiteJsonLd({ title: 'X' }));
   });
 });
