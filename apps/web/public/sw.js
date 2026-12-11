@@ -23,7 +23,7 @@
  * UI 自检守望：页面每 2s 通过 postMessage 送心跳（含最后步骤面包屑与构建指纹）。
  * 本线程独立于页面主线程，即使页面被同步长任务占满仍能定时检查并向 /api/diag 上报。
  */
-const VERSION = 'freeidx-v2.9.60';
+const VERSION = 'freeidx-v2.9.61';
 const STATIC_CACHE = 'freeidx-static';
 const STATIC_MAX = 120;
 const SHELL = ['/', '/manifest.webmanifest'];

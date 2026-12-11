@@ -138,30 +138,30 @@ export function ModPage() {
           <span className="mx-1 hidden h-4 w-px bg-zh-line sm:block" />
           {perms?.allowmod && (
             <>
-              <button className={toolCls} disabled={act.isPending} onClick={() => run('top', 1)}>
+              <button type="button" className={toolCls} disabled={act.isPending} onClick={() => run('top', 1)}>
                 <Icon name="top" className="size-3.5" />
                 {t('top_label')}
               </button>
-              <button className={toolCls} disabled={act.isPending} onClick={() => run('top', 3)}>
+              <button type="button" className={toolCls} disabled={act.isPending} onClick={() => run('top', 3)}>
                 <Icon name="top" className="size-3.5" />
                 {t('mod_top_all')}
               </button>
-              <button className={toolCls} disabled={act.isPending} onClick={() => run('untop')}>
+              <button type="button" className={toolCls} disabled={act.isPending} onClick={() => run('untop')}>
                 {t('mod_untop')}
               </button>
-              <button className={toolCls} disabled={act.isPending} onClick={() => run('close', 1)}>
+              <button type="button" className={toolCls} disabled={act.isPending} onClick={() => run('close', 1)}>
                 <Icon name="lock" className="size-3.5" />
                 {t('mod_close')}
               </button>
-              <button className={toolCls} disabled={act.isPending} onClick={() => run('close', 0)}>
+              <button type="button" className={toolCls} disabled={act.isPending} onClick={() => run('close', 0)}>
                 <Icon name="unlock" className="size-3.5" />
                 {t('mod_open')}
               </button>
-              <button className={toolCls} disabled={act.isPending} onClick={() => run('digest', 1)}>
+              <button type="button" className={toolCls} disabled={act.isPending} onClick={() => run('digest', 1)}>
                 <Icon name="gem" className="size-3.5" />
                 {t('digest_label')}
               </button>
-              <button className={toolCls} disabled={act.isPending} onClick={() => run('digest', 0)}>
+              <button type="button" className={toolCls} disabled={act.isPending} onClick={() => run('digest', 0)}>
                 {t('mod_undigest')}
               </button>
             </>
@@ -183,13 +183,13 @@ export function ModPage() {
                     </option>
                   ))}
               </select>
-              <button className={toolCls} disabled={act.isPending} onClick={() => run('move')}>
+              <button type="button" className={toolCls} disabled={act.isPending} onClick={() => run('move')}>
                 {t('mod_move')}
               </button>
             </>
           )}
           {perms?.allowdelete && (
-            <button className={cx(toolCls, 'hover:border-destructive hover:text-destructive')} disabled={act.isPending} onClick={() => run('delete')}>
+            <button type="button" className={cx(toolCls, 'hover:border-destructive hover:text-destructive')} disabled={act.isPending} onClick={() => run('delete')}>
               <Icon name="trash" className="size-3.5" />
               {t('delete')}
             </button>

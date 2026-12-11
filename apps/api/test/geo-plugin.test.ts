@@ -42,8 +42,10 @@ function envFor(kv: Record<string, { v: string }>) {
     // 索引页预渲染（「Bytespider 默认仍给正文」用例）：真实 SQL 带 WHERE ok = 1，
     // 上面两条泛化规则都不含该子句故从不匹配，这里补一条精确的
     { test: /FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 50/, rows: [] },
-    // sitemap.xml（seo.ts sitemapXml）：LIMIT 1000 扫描，上面 LIMIT 50 规则不匹配，
-    // 需单独一条，否则 sitemap 请求落 unmatched SQL → 404
+    // sitemap 分片（seo.ts）：入口 sitemapIndex 走 COUNT 定分片数；core 片扫 tags，threads 片带 OFFSET。
+    // 三条都需单独兜底，否则 sitemap 请求落 unmatched SQL → 404
+    { test: /SELECT COUNT\(\*\) AS cnt FROM bbs_thread WHERE ok = 1/, first: { cnt: 0 } },
+    { test: /SELECT tid,last_date FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000 OFFSET/, rows: [] },
     { test: /FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000/, rows: [] },
     { test: /bbs_cache/, first: null },
   ];

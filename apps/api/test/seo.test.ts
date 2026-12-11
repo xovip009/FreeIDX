@@ -47,6 +47,9 @@ function rules(extState?: Record<string, unknown>): SqlRule[] {
     { test: /message_fmt FROM bbs_post/, first: { message_fmt: '<p>首贴内容</p>' } },
     { test: /SELECT subject,username FROM bbs_thread WHERE tid = \? AND ok = 1/, first: { subject: '标题 <OG> & 分享', username: 'admin' } },
     { test: /FROM bbs_thread WHERE tid = \?/, first: { subject: '你好世界', username: 'admin', create_date: 1700000001, posts: 1, ok: 1 } },
+    { test: /SELECT COUNT\(\*\) AS cnt FROM bbs_thread WHERE ok = 1/, first: { cnt: 1 } },
+    // threads 分片规则必须前置：下方通用 LIMIT 1000 规则是子串匹配，会抢走带 OFFSET 的分片 SQL
+    { test: /SELECT tid,last_date FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000 OFFSET/, rows: [{ tid: 2, last_date: 1700000002 }] },
     { test: /FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000/, rows: [{ tid: 2, last_date: 1700000002, tags: '新闻,攻略' }] },
     { test: /FROM bbs_collection WHERE enabled = 1/, rows: [{ slug: 'starter-guide' }] },
     { test: /FROM bbs_collection WHERE slug = \?/, first: { name: '新手指南', intro: '从零开始', tids: '[2]' } },
@@ -142,20 +145,46 @@ describe('robots.txt 端点', () => {
   });
 });
 
-describe('sitemap.xml（契约 ③ registerRoute）', () => {
-  it('启用：首页/可见版块/主题清单', async () => {
+describe('sitemap 分片（契约 ③ registerRoute）', () => {
+  it('sitemap.xml 是 sitemapindex：列静态片 + 主题分片（1 帖 = 1 片）', async () => {
     const { env } = envFor();
     const res = await app.request('/sitemap.xml', { headers: HUMAN }, env as never);
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toContain('application/xml');
     const xml = await res.text();
+    expect(xml).toContain('<sitemapindex');
+    expect(xml).toContain('<loc>http://localhost/sitemap-core.xml</loc>');
+    expect(xml).toContain('<loc>http://localhost/sitemap-threads-1.xml</loc>');
+    expect(xml).not.toContain('<urlset');
+  });
+
+  it('sitemap-core.xml：首页/可见版块/合集/热门标签', async () => {
+    const { env } = envFor();
+    const res = await app.request('/sitemap-core.xml', { headers: HUMAN }, env as never);
+    expect(res.status).toBe(200);
+    const xml = await res.text();
+    expect(xml).toContain('<urlset');
     expect(xml).toContain('<loc>http://localhost/</loc>');
     expect(xml).toContain('<loc>http://localhost/forum/1</loc>');
-    expect(xml).toContain('<loc>http://localhost/thread/2</loc>');
-    expect(xml).toContain('<lastmod>2023-11-14</lastmod>');
-    // A 聚合页收录：启用合集 + 热门标签（从主题 tags 顺带统计）
     expect(xml).toContain('<loc>http://localhost/collections/starter-guide</loc>');
     expect(xml).toContain('<loc>http://localhost/tags/%E6%96%B0%E9%97%BB</loc>');
+    expect(xml).not.toContain('/thread/'); // 主题只在 threads 分片
+  });
+
+  it('sitemap-threads-1.xml：主题清单带 lastmod', async () => {
+    const { env } = envFor();
+    const res = await app.request('/sitemap-threads-1.xml', { headers: HUMAN }, env as never);
+    expect(res.status).toBe(200);
+    const xml = await res.text();
+    expect(xml).toContain('<urlset');
+    expect(xml).toContain('<loc>http://localhost/thread/2</loc>');
+    expect(xml).toContain('<lastmod>2023-11-14</lastmod>');
+  });
+
+  it('主题分片越界（page=0 / 非数字）返回 404', async () => {
+    const { env } = envFor();
+    expect((await app.request('/sitemap-threads-0.xml', { headers: HUMAN }, env as never)).status).toBe(404);
+    expect((await app.request('/sitemap-threads-abc.xml', { headers: HUMAN }, env as never)).status).toBe(404);
   });
 
   it('停用 seo 后 404（属插件职责，核心不代发 sitemap）', async () => {

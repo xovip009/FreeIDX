@@ -111,50 +111,94 @@ const SITEMAP_TTL = 3600;
 const FEED_LIMIT = 30;
 const FEED_TTL = 1800;
 
+/** 主题分片大小：单文件 URL 上限 + 单次 D1 扫描行数双控（与原单文件 1000 同口径） */
+const SITEMAP_PAGE_SIZE = 1000;
+
+type SitemapEntry = { loc: string; lastmod?: string; priority: string };
+
+/** urlset 输出（单个 sitemap 分片） */
+function sitemapUrlset(entries: SitemapEntry[]): string {
+  const body = entries
+    .map(
+      (e) =>
+        `<url><loc>${escXml(e.loc)}</loc>${e.lastmod ? `<lastmod>${e.lastmod}</lastmod>` : ''}<priority>${e.priority}</priority></url>`,
+    )
+    .join('');
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${body}</urlset>`;
+}
+
+/** sitemapindex 输出（入口：静态片 + 各主题分片） */
+function sitemapIndexXml(locs: string[]): string {
+  const body = locs.map((loc) => `<sitemap><loc>${escXml(loc)}</loc></sitemap>`).join('');
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${body}</sitemapindex>`;
+}
+
+function sitemapResponse(xml: string): Response {
+  return new Response(xml, {
+    status: 200,
+    headers: {
+      'content-type': 'application/xml; charset=utf-8',
+      'cache-control': `public, max-age=${SITEMAP_TTL}`,
+    },
+  });
+}
+
 /**
- * sitemap.xml（契约 ③ 路由）。
- * 全站同值文档（仅游客可读版块 + 已过审主题，与请求方无关）→ 直接吃边缘缓存：
- * 命中即返回，免掉 getExtensions（扩展状态 + 各启用插件配置的读穿）、forumlist/grouplist 读穿，
- * 以及那条 1000 行的 bbs_thread 扫描 —— 这是全站 rows_read 最大的单条查询，爬虫每次抓 sitemap 都会触发。
- * 无 Cache API 环境（workers.dev 直访、单测裸 app.request）恒 miss，退化为原链路，行为不变。
+ * sitemap.xml（契约 ③ 路由）= sitemapindex 入口。
+ * 旧版单文件硬编码 LIMIT 1000，超过 1000 篇的老帖永远进不了 sitemap；改为索引 + 分片后：
+ *  - /sitemap-core.xml：首页/游客可见版块/合集/热门标签（低频聚合，独立缓存）
+ *  - /sitemap-threads-{n}.xml：主题第 n 片，每片 1000 条，全部已过审主题均可收录
+ * 全站同值文档（与请求方无关）→ 各 URL 各自吃边缘缓存，命中即免掉整套装配。
+ * 无 Cache API 环境（workers.dev 直访、单测裸 app.request）恒 miss，退化为原链路。
  */
-async function sitemapXml(c: unknown): Promise<unknown> {
+async function sitemapIndex(c: unknown): Promise<unknown> {
   const ctx = c as {
     get: (k: string) => unknown;
     env: { SITE_URL?: string };
     req: { url: string; raw: { headers: { get: (name: string) => string | null } } };
   };
-  // 带登录轨 Cookie 的请求（站长自查）跳过读缓存，保证配置变更当场可见
   if (!isPersonalRequest(ctx.req.raw.headers)) {
     const hit = await edgeLookup(ctx.req.url, SHARED_UA);
     if (hit) return hit;
   }
   const db = ctx.get('db') as D1b;
   const cache = ctx.get('cache') as Cache;
-  // 多域名部署：sitemap 里的绝对地址一律指向主域名（后台「站点网址」优先，SITE_URL 兜底）
+  const setting = await loadSetting(cache, db);
+  const base = canonicalBase(ctx, setting);
+  // 分片数由已过审主题总数推出；COUNT 走索引聚合，远轻于旧版每次扫描 1000 行宽表
+  const countRow = await db
+    .prepare<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM bbs_thread WHERE ok = 1')
+    .first<{ cnt: number }>();
+  const total = Math.max(0, Number(countRow?.cnt ?? 0));
+  const pages = Math.max(1, Math.ceil(total / SITEMAP_PAGE_SIZE));
+  const locs = [`${base}/sitemap-core.xml`];
+  for (let i = 1; i <= pages; i++) locs.push(`${base}/sitemap-threads-${i}.xml`);
+  const xml = sitemapIndexXml(locs);
+  edgeStore(ctx.req.url, SHARED_UA, xml, SITEMAP_TTL, maybeCtx(c), 'application/xml; charset=utf-8');
+  return sitemapResponse(xml);
+}
+
+/** 静态聚合片：首页 / 游客可见版块 / 启用合集 / 热门标签（从最近 1000 帖 tags 统计） */
+async function sitemapCore(c: unknown): Promise<unknown> {
+  const ctx = c as {
+    get: (k: string) => unknown;
+    env: { SITE_URL?: string };
+    req: { url: string; raw: { headers: { get: (name: string) => string | null } } };
+  };
+  if (!isPersonalRequest(ctx.req.raw.headers)) {
+    const hit = await edgeLookup(ctx.req.url, SHARED_UA);
+    if (hit) return hit;
+  }
+  const db = ctx.get('db') as D1b;
+  const cache = ctx.get('cache') as Cache;
   const setting = await loadSetting(cache, db);
   const base = canonicalBase(ctx, setting);
   const [forumlist, grouplist] = await Promise.all([loadForumlist(cache, db), loadGrouplist(cache, db)]);
-  // 仅收录游客（gid=0）可读版块，与前台可见性一致（§16.2）
   const visible = forumListAccessFilter(forumlist, 0, grouplist);
-  const entries: { loc: string; lastmod?: string; priority: string }[] = [
-    { loc: `${base}/`, priority: '1.0' },
-  ];
+  const entries: SitemapEntry[] = [{ loc: `${base}/`, priority: '1.0' }];
   for (const f of Object.values(visible)) {
     entries.push({ loc: `${base}/forum/${f.fid}`, priority: '0.8' });
   }
-  const rows = await db
-    .prepare<{ tid: number; last_date: number; tags: string | null }>(
-      // tt_check：仅收录已过审主题（ok=1）；tags 顺带取回供聚合页收录，避免二次全表扫描
-      'SELECT tid,last_date,tags FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000',
-    )
-    .all();
-  for (const r of rows.results) {
-    entries.push({ loc: `${base}/thread/${r.tid}`, lastmod: isoDate(r.last_date), priority: '0.6' });
-  }
-  /* A 聚合页收录：已启用合集（有界）+ 热门标签（从上面的 tags 顺带统计，取前 100 个）。
-   * 标签 URL 走 encodeURIComponent，与前端 /tags/:tag 路由的 decodeTag 往返一致。
-   * 两者均为增量收录：查询失败（旧库无表 / 异常）时静默跳过，绝不让整份 sitemap 变 404。 */
   try {
     const cols = await db
       .prepare<{ slug: string }>('SELECT slug FROM bbs_collection WHERE enabled = 1 ORDER BY sort ASC, id ASC LIMIT 100')
@@ -165,8 +209,14 @@ async function sitemapXml(c: unknown): Promise<unknown> {
   } catch (err) {
     console.warn('[seo] sitemap collections skipped:', err instanceof Error ? err.message : String(err));
   }
+  // 标签从最近 1000 帖顺带统计（低频聚合，取前 100），与前端 /tags/:tag 的 decodeTag 往返一致
+  const tagRows = await db
+    .prepare<{ tags: string | null }>(
+      'SELECT tags FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000',
+    )
+    .all();
   const tagCounts = new Map<string, number>();
-  for (const r of rows.results) {
+  for (const r of tagRows.results) {
     for (const raw of String(r.tags ?? '').split(',')) {
       const tag = raw.trim();
       if (tag) tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
@@ -176,21 +226,46 @@ async function sitemapXml(c: unknown): Promise<unknown> {
   for (const [tag] of topTags) {
     entries.push({ loc: `${base}/tags/${encodeURIComponent(tag)}`, priority: '0.7' });
   }
-  const body = entries
-    .map(
-      (e) =>
-        `<url><loc>${escXml(e.loc)}</loc>${e.lastmod ? `<lastmod>${e.lastmod}</lastmod>` : ''}<priority>${e.priority}</priority></url>`,
-    )
-    .join('');
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${body}</urlset>`;
+  const xml = sitemapUrlset(entries);
   edgeStore(ctx.req.url, SHARED_UA, xml, SITEMAP_TTL, maybeCtx(c), 'application/xml; charset=utf-8');
-  return new Response(xml, {
-    status: 200,
-    headers: {
-      'content-type': 'application/xml; charset=utf-8',
-      'cache-control': `public, max-age=${SITEMAP_TTL}`,
-    },
-  });
+  return sitemapResponse(xml);
+}
+
+/** 主题分片：/sitemap-threads-{n}.xml（n 从 1 起），每片 1000 条，覆盖全部已过审主题 */
+async function sitemapThreads(c: unknown): Promise<unknown> {
+  const ctx = c as {
+    get: (k: string) => unknown;
+    env: { SITE_URL?: string };
+    req: { url: string; path?: string; raw: { headers: { get: (name: string) => string | null } } };
+  };
+  const m = /^\/sitemap-threads-(\d+)\.xml$/.exec(ctx.req.path ?? '');
+  if (!m) return new Response(null, { status: 404 });
+  const page = Math.trunc(Number(m[1]));
+  if (!Number.isFinite(page) || page < 1 || page > 100000) return new Response(null, { status: 404 });
+  if (!isPersonalRequest(ctx.req.raw.headers)) {
+    const hit = await edgeLookup(ctx.req.url, SHARED_UA);
+    if (hit) return hit;
+  }
+  const db = ctx.get('db') as D1b;
+  const cache = ctx.get('cache') as Cache;
+  const setting = await loadSetting(cache, db);
+  const base = canonicalBase(ctx, setting);
+  const offset = (page - 1) * SITEMAP_PAGE_SIZE;
+  // OFFSET 上界由索引页数约束；这里再夹一道，杜绝构造超大偏移拖垮 D1
+  if (offset > 100_000_000) return new Response(null, { status: 404 });
+  const rows = await db
+    .prepare<{ tid: number; last_date: number }>(
+      `SELECT tid,last_date FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT ${SITEMAP_PAGE_SIZE} OFFSET ${offset}`,
+    )
+    .all();
+  const entries: SitemapEntry[] = rows.results.map((r) => ({
+    loc: `${base}/thread/${r.tid}`,
+    lastmod: isoDate(r.last_date),
+    priority: '0.6',
+  }));
+  const xml = sitemapUrlset(entries);
+  edgeStore(ctx.req.url, SHARED_UA, xml, SITEMAP_TTL, maybeCtx(c), 'application/xml; charset=utf-8');
+  return sitemapResponse(xml);
 }
 
 /**
@@ -765,7 +840,9 @@ export const seoPlugin: ExtensionModule = {
   },
   schema: SEO_SCHEMA,
   setup(api: ExtensionApi) {
-    api.registerRoute('GET', '/sitemap.xml', sitemapXml);
+    api.registerRoute('GET', '/sitemap.xml', sitemapIndex);
+    api.registerRoute('GET', '/sitemap-core.xml', sitemapCore);
+    api.registerRoute('GET', '/sitemap-threads-*.xml', sitemapThreads);
     api.registerRoute('GET', '/feed.xml', feedXml);
     api.registerRoute('GET', '/og/*.svg', ogImage);
     api.registerRoute('GET', '*.htm', async (c) => {

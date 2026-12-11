@@ -1,6 +1,6 @@
 {
   "name": "@freeidx/shared",
-  "version": "2.9.60",
+  "version": "2.9.61",
   "private": true,
   "type": "module",
   "exports": {

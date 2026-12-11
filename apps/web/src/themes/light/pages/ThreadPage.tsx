@@ -1013,10 +1013,10 @@ export function ThreadPage() {
                     <>
                       <hr className="my-3 border-zh-line" />
                       <div className="flex flex-wrap gap-2">
-                        <button className={alertBtn} disabled={chkBusy} onClick={() => void doRecycle(-1)}>
+                        <button type="button" className={alertBtn} disabled={chkBusy} onClick={() => void doRecycle(-1)}>
                           {t('restore')}
                         </button>
-                        <button className={alertBtn} disabled={chkBusy} onClick={() => void doRecycle(1)}>
+                        <button type="button" className={alertBtn} disabled={chkBusy} onClick={() => void doRecycle(1)}>
                           {t('purge_delete')}
                         </button>
                       </div>

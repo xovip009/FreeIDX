@@ -53,7 +53,9 @@ function rules(): SqlRule[] {
     { test: /message_fmt FROM bbs_post/, first: { message_fmt: '<p>首贴内容</p>' } },
     { test: /FROM bbs_post WHERE tid = \?/, rows: [] },
     { test: /FROM bbs_thread ORDER BY last_date DESC LIMIT 50/, rows: [{ tid: 2, subject: '你好世界' }] },
-    // sitemap.xml 的主题清单（全站最大的单条扫描：1000 行）
+    // sitemap 分片：入口 COUNT 定片数、core 片扫 tags、threads 片带 OFFSET
+    { test: /SELECT COUNT\(\*\) AS cnt FROM bbs_thread WHERE ok = 1/, first: { cnt: 1 } },
+    { test: /SELECT tid,last_date FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000 OFFSET/, rows: [{ tid: 2, last_date: 1700000002 }] },
     { test: /FROM bbs_thread WHERE ok = 1 ORDER BY last_date DESC LIMIT 1000/, rows: [{ tid: 2, last_date: 1700000002 }] },
     // llms.txt 的精华主题清单
     { test: /FROM bbs_thread WHERE digest > 0/, rows: [{ tid: 2, subject: '你好世界' }] },
@@ -502,14 +504,15 @@ describe('边缘缓存：robots.txt / llms.txt（同值文档，AI 爬虫高频�
 });
 
 describe('边缘缓存：sitemap.xml', () => {
-  it('首次落缓存（含 1000 行主题扫描），二次 HIT 不再触发扫描与版块读穿', async () => {
+  it('首次落缓存（COUNT 定片数），二次 HIT 不再触发 COUNT 与读穿', async () => {
     const first = await hit('/sitemap.xml');
     expect(first.res.status).toBe(200);
     expect(first.res.headers.get('content-type')).toContain('application/xml');
     const xml = await first.res.text();
-    expect(xml).toContain('<loc>http://localhost/</loc>');
-    expect(xml).toContain('<loc>http://localhost/thread/2</loc>');
-    expect(first.source.calls.some((c) => /FROM bbs_thread WHERE ok = 1/.test(c.sql))).toBe(true);
+    expect(xml).toContain('<sitemapindex');
+    expect(xml).toContain('<loc>http://localhost/sitemap-core.xml</loc>');
+    expect(xml).toContain('<loc>http://localhost/sitemap-threads-1.xml</loc>');
+    expect(first.source.calls.some((c) => /SELECT COUNT\(\*\) AS cnt FROM bbs_thread WHERE ok = 1/.test(c.sql))).toBe(true);
 
     // 缓存副本与响应头口径一致：application/xml（非默认 HTML）+ max-age=3600
     expect(freshEntries().length).toBe(1);
@@ -520,9 +523,9 @@ describe('边缘缓存：sitemap.xml', () => {
 
     const second = await hit('/sitemap.xml', {}, envFor());
     expect(second.res.headers.get('x-edge-cache')).toBe('HIT');
-    expect(await second.res.text()).toContain('<loc>http://localhost/thread/2</loc>');
-    // 命中即出：全站最大的那条扫描 + forumlist/grouplist 读穿都不再发生
-    expect(second.source.calls.some((c) => /FROM bbs_thread WHERE ok = 1/.test(c.sql))).toBe(false);
+    expect(await second.res.text()).toContain('<loc>http://localhost/sitemap-core.xml</loc>');
+    // 命中即出：COUNT 聚合 + forumlist/grouplist 读穿都不再发生
+    expect(second.source.calls.some((c) => /SELECT COUNT\(\*\) AS cnt FROM bbs_thread WHERE ok = 1/.test(c.sql))).toBe(false);
     expect(second.source.calls.some((c) => /FROM bbs_forum ORDER BY/.test(c.sql))).toBe(false);
   });
 

@@ -31,4 +31,5 @@ export * from './password-strength';
 export * from './reading-progress';
 export * from './critical-css';
 export * from './share';
+export * from './share-target';
 export * from './shell-jsonld';

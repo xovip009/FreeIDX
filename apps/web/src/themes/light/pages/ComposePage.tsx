@@ -6,6 +6,7 @@ import {
   CONTENT_LANGS,
   detectContentLang,
   forumIconOf,
+  sharedComposeDraft,
   type ContentLang,
   type ForumNode,
 } from '@freeidx/shared';
@@ -69,6 +70,13 @@ export function ComposePage() {
   const qc = useQueryClient();
   const routeParams = useParams();
   const [search] = useSearchParams();
+  /* PWA Web Share Target：系统分享经 /new?title=&text=&url= 进来，只取一次做预填草稿，
+     优先于本地/云端草稿恢复（用户明确是带着分享内容来的，不该被旧草稿覆盖）。 */
+  const sharedDraft = useMemo(
+    () => sharedComposeDraft(search.get('title'), search.get('text'), search.get('url')),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [], // 仅在首次 mount 读取；草稿恢复 ref 也只认首个 uid，语义一致
+  );
   const forumlist = useAuth((s) => s.forumlist);
   const grouplist = useAuth((s) => s.grouplist);
   const me = useAuth((s) => s.me);
@@ -221,6 +229,19 @@ export function ComposePage() {
     if (!loaded || !me || restoredRef.current === me.uid) return;
     restoredRef.current = me.uid;
     mark('compose:mount');
+    /* PWA 分享预填优先：有分享内容就不灌本地/云草稿，避免用户带来的正文被旧稿覆盖。
+       云端草稿仍拉取以填充历史列表，但不回填正文。 */
+    if (sharedDraft) {
+      setSubject(sharedDraft.title);
+      setRestoredHtml(sharedDraft.html);
+      setBody(sharedDraft.html);
+      setResetToken((n) => n + 1);
+      void fetchCloudDraft<Omit<ComposeDraft, 'savedAt'>>('compose', 0).then((r) => {
+        setDraftHistory(r.history);
+        cloudBaseRef.current = r.draft?.savedAt ?? 0;
+      });
+      return;
+    }
     const local = readComposeDraft(me.uid);
     applyComposeDraft(local);
     /* A1 云同步：云端更新则覆盖本地，跨设备续写 */
@@ -230,7 +251,7 @@ export function ComposePage() {
       /* B3：云端回填是异步的，用户可能已经 typing；此时只登记基线，绝不覆盖当前正文 */
       if (r.draft && r.draft.savedAt > (local?.savedAt ?? 0) && !dirtyRef.current) applyComposeDraft(r.draft);
     });
-  }, [loaded, me]);
+  }, [loaded, me, sharedDraft]);
 
   /* 编辑器懒加载（LazyComposer）：空闲期预热 vendor-editor chunk，使展开即就绪（同 ThreadPage 口径） */
   useEffect(() => {
