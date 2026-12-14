@@ -58,6 +58,32 @@ describe('C1 FAQ/HowTo JSON-LD 输出', () => {
   });
 });
 
+describe('A1 DiscussionForumPosting 时间字段', () => {
+  function posting(entity: Record<string, unknown>) {
+    const meta = threadMeta(entity);
+    headContribution(meta);
+    return meta.jsonLd.find((x) => x['@type'] === 'DiscussionForumPosting') as Record<string, unknown>;
+  }
+
+  it('createDate→datePublished、modifiedDate→dateModified，严格区分', () => {
+    const node = posting({ createDate: 1700000000, modifiedDate: 1700003600 });
+    expect(node.datePublished).toBe('2023-11-14T22:13:20.000Z');
+    expect(node.dateModified).toBe('2023-11-14T23:13:20.000Z');
+  });
+
+  it('老插件只传 lastDate 时 datePublished 兼容回退，dateModified 省略', () => {
+    const node = posting({ lastDate: 1700000000 });
+    expect(node.datePublished).toBe('2023-11-14T22:13:20.000Z');
+    expect(node.dateModified).toBeUndefined();
+  });
+
+  it('时间字段缺省时不填假值', () => {
+    const node = posting({});
+    expect(node.datePublished).toBeUndefined();
+    expect(node.dateModified).toBeUndefined();
+  });
+});
+
 describe('A1 VideoObject JSON-LD 输出', () => {
   it('entity.video 的每个视频各输出一个 VideoObject，embedUrl 正确', () => {
     const meta = threadMeta({

@@ -177,11 +177,12 @@ async function buildFallback(
         subject: string;
         username: string;
         create_date: number;
+        last_date: number;
         posts: number;
         ok: number;
         content_buy: number;
       }>(
-        'SELECT fid,subject,username,create_date,posts,ok,content_buy FROM bbs_thread WHERE tid = ?',
+        'SELECT fid,subject,username,create_date,last_date,posts,ok,content_buy FROM bbs_thread WHERE tid = ?',
       )
       .bind(tid)
       .first<{
@@ -189,6 +190,7 @@ async function buildFallback(
         subject: string;
         username: string;
         create_date: number;
+        last_date: number;
         posts: number;
         ok: number;
         content_buy: number;
@@ -209,7 +211,7 @@ async function buildFallback(
       : stripPaidMarkers(first?.message_fmt ?? '');
     const rich = extractRichResults(contentHtml);
     const videos = extractVideoObjects(contentHtml, th.subject);
-    const meta = newPageMeta('thread', rt, setting, { tid, seoTitle: th.subject, lastDate: th.create_date, username: th.username, posts: th.posts, forumName, faq: rich.faq, howTo: rich.howTo, video: videos });
+    const meta = newPageMeta('thread', rt, setting, { tid, seoTitle: th.subject, createDate: th.create_date, modifiedDate: th.last_date, username: th.username, posts: th.posts, forumName, faq: rich.faq, howTo: rich.howTo, video: videos });
     const body =
       `<main><article><h1>${escAttr(th.subject)}</h1>` +
       `<p>${escAttr(t('seo.author', { name: th.username }))} · <time datetime="${new Date(th.create_date * 1000).toISOString()}">` +

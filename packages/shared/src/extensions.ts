@@ -66,7 +66,12 @@ export interface PageMeta {
     uid?: number;
     seoTitle?: string;
     seoKeywords?: string;
+    /** @deprecated 语义歧义（历史上传的是 create_date）；新代码用 createDate/modifiedDate，此处仅供老插件兼容 */
     lastDate?: number;
+    /** A1 帖子结构化：发帖时间（datePublished 来源），与 modifiedDate 严格区分 */
+    createDate?: number;
+    /** A1 帖子结构化：最后活动时间 bbs_thread.last_date（dateModified 来源） */
+    modifiedDate?: number;
     digest?: number;
     /** B4 JSON-LD 增强：作者名 / 回帖数 / 版块名（仅 seo 插件消费，字段缺省时省略对应结构化数据） */
     username?: string;

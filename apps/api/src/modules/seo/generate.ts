@@ -30,6 +30,7 @@ interface ThreadSeoRow {
   subject: string;
   username: string;
   create_date: number;
+  last_date: number;
   posts: number;
   views: number;
   /** 付费主题价格>0 时，静态页必须剥离 [ttPay] 段正文（爬虫/游客无购买态） */
@@ -50,7 +51,7 @@ export async function generateThreadSeoHtml(deps: SeoDeps, tid: number): Promise
     const { db, cache, env } = deps;
     const th = await db
       .prepare<ThreadSeoRow>(
-        'SELECT tid,fid,subject,username,create_date,posts,views,ok,content_buy FROM bbs_thread WHERE tid = ?',
+        'SELECT tid,fid,subject,username,create_date,last_date,posts,views,ok,content_buy FROM bbs_thread WHERE tid = ?',
       )
       .bind(tid)
       .first<ThreadSeoRow>();
@@ -82,7 +83,8 @@ export async function generateThreadSeoHtml(deps: SeoDeps, tid: number): Promise
     const meta = newPageMeta('thread', canonical, setting, {
       tid,
       seoTitle: th.subject,
-      lastDate: th.create_date,
+      createDate: th.create_date,
+      modifiedDate: th.last_date,
       username: th.username,
       posts: th.posts,
       forumName,

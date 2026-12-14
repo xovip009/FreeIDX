@@ -430,15 +430,20 @@ export function headContribution(meta: PageMeta): void {
     });
   } else if (meta.kind === 'thread' && e?.tid) {
     /* B4 增强：DiscussionForumPosting 补 author/interactionStatistic（评论数），
-     * BreadcrumbList 补版块层级（首页 → 版块 → 主题），字段缺失时省略而非填假值。 */
+     * BreadcrumbList 补版块层级（首页 → 版块 → 主题），字段缺失时省略而非填假值。
+     * A1：datePublished 取真实发帖时间 createDate（老插件兼容回退 lastDate），
+     * dateModified 取最后活动时间 modifiedDate（bbs_thread.last_date）；两者严格区分，缺一省略不填假值。 */
     const author = (e as { username?: string }).username;
     const replies = (e as { posts?: number }).posts;
+    const published = e.createDate ?? e.lastDate;
+    const modified = e.modifiedDate;
     const posting: Record<string, unknown> = {
       '@context': 'https://schema.org',
       '@type': 'DiscussionForumPosting',
       headline: e.seoTitle || meta.title,
       url: meta.canonical,
-      datePublished: e.lastDate ? new Date(e.lastDate * 1000).toISOString() : undefined,
+      datePublished: published ? new Date(published * 1000).toISOString() : undefined,
+      dateModified: modified ? new Date(modified * 1000).toISOString() : undefined,
     };
     if (author) posting.author = { '@type': 'Person', name: author };
     if (typeof replies === 'number' && replies >= 0) {

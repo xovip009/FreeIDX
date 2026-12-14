@@ -995,3 +995,88 @@ li[id^='pid-']:target {
   }
 }
 
+
+/* ============ B1 打印样式 ============
+   论坛帖子常被「打印 / 存 PDF」；默认界面样式会把导航栏、按钮、回复框、
+   悬浮工具一起打进纸面。这里只做纸面适配：隐藏交互 chrome、正文铺满黑字白底、
+   外链附 URL、代码块/图片避免跨页截断。不改屏幕态样式，不碰编辑器排版与正文 HTML。 */
+@media print {
+  @page {
+    margin: 16mm 14mm;
+  }
+
+  html,
+  body {
+    background: #fff !important;
+    color: #000 !important;
+  }
+
+  /* 交互 chrome：顶栏/移动导航/页脚/skip-link/悬浮按钮/表单/分页一律不打印 */
+  header,
+  nav,
+  footer,
+  aside,
+  form,
+  button,
+  .fi-skip-link,
+  #mobile_nav,
+  .header_nav_2_mobile_menu,
+  [role='dialog'],
+  [aria-hidden='true'] {
+    display: none !important;
+  }
+
+  /* 主内容：去掉屏幕态的顶栏偏移与内边距，铺满纸宽 */
+  #body,
+  main {
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+  }
+
+  /* 顶栏 fixed 留下的占位若为非语义容器，按 id 再兜一层 */
+  #body {
+    padding-top: 0 !important;
+  }
+
+  article,
+  .post-body {
+    display: block !important;
+    overflow: visible !important;
+    color: #000 !important;
+    background: #fff !important;
+  }
+
+  /* 正文里用户贴的彩色字/链接统一压成黑字，保证纸面可读 */
+  .post-body,
+  .post-body * {
+    color: #000 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+
+  /* 外链附 URL（仅 a[href] 且非纯锚点），便于纸面追溯来源 */
+  .post-body a[href^='http']::after {
+    content: ' (' attr(href) ')';
+    font-size: 0.85em;
+    word-break: break-all;
+  }
+
+  pre,
+  blockquote,
+  img {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  img {
+    max-width: 100% !important;
+    height: auto !important;
+  }
+
+  a {
+    text-decoration: underline;
+  }
+}

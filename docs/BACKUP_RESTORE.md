@@ -11,12 +11,16 @@
 |---|---|
 | 频率 | 生产库**每天至少 1 次**；发版、应用迁移、后台批量导入/删除前**额外备份 1 次** |
 | 保留 | 默认保留同库最近 **10** 份 `<db>-<时间戳>.sql`；`--keep 0` 关闭轮转 |
-| 位置 | `backups/d1/`（本地，禁止提交） |
+| 位置 | `backups/d1/`（本地，禁止提交）+ 可选 R2 异地 `freeidx-files` 桶 `d1-backups/` 前缀 |
 | 校验 | 导出后检查文件存在且 > 32 bytes；过小直接失败，避免「备份成功但文件是空的」 |
 
 ```bash
-# 远端全量（默认）
+# 远端全量（默认；自动发现业务表绕过 FTS5，无需手工 --table）
 node scripts/backup-d1.mjs
+# 异地备份：本地落盘 + 上传 R2（fail-soft，上传失败不影响本地成功）
+node scripts/backup-d1.mjs --to-r2
+# 严格模式：R2 失败以退出码 4 结束（供 CI/定时任务告警）
+node scripts/backup-d1.mjs --to-r2 --r2-strict
 # 本地 wrangler dev 库
 node scripts/backup-d1.mjs --local
 # 只导数据、不含建表语句（恢复时不会撞 CREATE TABLE）
@@ -25,22 +29,20 @@ node scripts/backup-d1.mjs --no-schema
 node scripts/backup-d1.mjs --table bbs_user --table bbs_thread
 ```
 
-### 已知限制：整库导出会被 FTS5 虚表阻断
+### FTS5 虚表限制（已自动绕过）
 
-库里 migration `0045_fts_search.sql` 建了 `ft_thread` / `ft_post` 两个 FTS5 虚表。
-`wrangler d1 export`（不带 `--table`）会报：
+库里 migration `0045_fts_search.sql` 建了 `ft_thread` / `ft_post` 两个 FTS5 虚表，
+`wrangler d1 export`（不带 `--table`）会报 `cannot export databases with Virtual Tables (fts5)`。
+`backup-d1.mjs` 默认先用 `sqlite_master` 发现业务表（排除虚表与 shadow 表），再一次性
+`--table` 多表导出（已验证 57 表 / 3.9MB 成功），无需人工干预。`--local` 模式不做表发现。
 
-```
-D1 Export error: cannot export databases with Virtual Tables (fts5)
-```
+### 异地 R2（C1）
 
-绕过办法（任选其一）：
-
-1. 用 `--table` 显式列出要备份的业务表（已验证可正常导出，导出文件以 `CREATE TABLE` 开头）；
-2. 只备份数据：`--no-schema`（恢复时必须目标库已有相同结构）；
-3. 等 wrangler/miniflare 支持 FTS5 导出后再恢复整库模式。
-
-> `scripts/schema.mjs` 已改用 `sqlite_master` 查询生成快照（本地与远端同口径），不受此限制影响。
+- 桶：`freeidx-files`（`wrangler.toml` 的 FILES 绑定），前缀 `d1-backups/`，与 `tmp/` 生命周期规则隔离。
+- 凭据：优先环境变量 `CF_API_TOKEN` / `CF_ACCOUNT_ID`，缺省读项目根 `.cf_token` / `.cf_account`。
+- 轮转：本地与 R2 同口径，各保留最近 `--keep` 份（默认 10）。
+- fail-soft：R2 上传/轮转失败只告警、退出码仍 0；加 `--r2-strict` 才以退出码 4 结束。
+- 注意：脚本必须真正**删除** `CLOUDFLARE_*` 环境变量（设空串会被 wrangler 当有效账号 → 7404）。
 
 ## 2. 恢复演练（必须先做）
 

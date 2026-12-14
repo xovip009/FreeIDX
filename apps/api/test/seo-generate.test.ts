@@ -25,12 +25,12 @@ const GROUP_ADMIN = {
 };
 const FORUM1 = { fid: 1, name: '默认版块', rank: 1, threads: 2, todayposts: 0, todaythreads: 0, brief: '', announcement: '', accesson: 0, orderby: 0, icon: 0, moduids: '', seo_title: '', seo_keywords: '' };
 const AUTHOR = { uid: 1, gid: 1, username: 'admin', avatar: 7, password: 'x', salt: '', token_version: 0, email: 'a@b.c', threads: 2, posts: 5 };
-const SEO_THREAD = { tid: 500, fid: 1, subject: '新标题', username: 'admin', create_date: 1700000000, posts: 0, views: 1, ok: 1 };
+const SEO_THREAD = { tid: 500, fid: 1, subject: '新标题', username: 'admin', create_date: 1700000000, last_date: 1700003600, posts: 0, views: 1, ok: 1 };
 
 /** 生成侧读取的 SELECT（须排在通用 bbs_thread/bbs_post 规则之前） */
 function seoRules(): SqlRule[] {
   return [
-    { test: /SELECT tid,fid,subject,username,create_date,posts,views,ok,content_buy FROM bbs_thread/, first: () => ({ ...SEO_THREAD, content_buy: 0 }) },
+    { test: /SELECT tid,fid,subject,username,create_date,last_date,posts,views,ok,content_buy FROM bbs_thread/, first: () => ({ ...SEO_THREAD, content_buy: 0 }) },
     { test: /SELECT message_fmt FROM bbs_post WHERE tid = \? ORDER BY pid ASC/, first: { message_fmt: '<p>正文</p>' } },
     { test: /SELECT v FROM bbs_kv WHERE k = \?/, first: { v: SETTING } },
     { test: /SELECT v FROM bbs_cache/, first: null },
@@ -197,7 +197,7 @@ describe('改名 SEO 重建队列（§20.2 C 档）', () => {
       { test: /SELECT v FROM bbs_kv WHERE k = \?/, first: (p: readonly unknown[]) => ({ v: String(p[0]) === QUEUE_KEY ? JSON.stringify(queue) : SETTING }) },
       { test: /REPLACE INTO bbs_kv/, rows: [] },
       { test: /SELECT tid FROM bbs_thread WHERE uid = \? AND tid > \? ORDER BY tid ASC LIMIT \?/, rows: (p: readonly unknown[]) => tids.filter((t) => t > Number(p[1])).slice(0, Number(p[2])).map((tid) => ({ tid })) },
-      { test: /SELECT tid,fid,subject,username,create_date,posts,views,ok,content_buy FROM bbs_thread/, first: () => ({ ...SEO_THREAD, ok: over.threadOk ?? 1, content_buy: 0 }) },
+      { test: /SELECT tid,fid,subject,username,create_date,last_date,posts,views,ok,content_buy FROM bbs_thread/, first: () => ({ ...SEO_THREAD, ok: over.threadOk ?? 1, content_buy: 0 }) },
       { test: /FROM bbs_forum ORDER BY/, rows: [FORUM1] },
       { test: /bbs_forum_access/, rows: [] },
       { test: /SELECT message_fmt FROM bbs_post WHERE tid = \? ORDER BY pid ASC/, first: { message_fmt: '<p>正文</p>' } },
@@ -281,7 +281,7 @@ describe('B1 存量 SEO 有界回填（管理员触发）', () => {
       { test: /REPLACE INTO bbs_kv \(k,v,expiry\) VALUES \(\?,\?,\?\)/, changes: 1, apply: (p) => { kv.set(String(p[0]), String(p[1])); } },
       { test: /DELETE FROM bbs_kv WHERE k = \?/, changes: 1, apply: (p) => { kv.delete(String(p[0])); } },
       { test: /SELECT tid FROM bbs_thread WHERE tid > \? ORDER BY tid ASC LIMIT \?/, rows: (p: readonly unknown[]) => tids.filter((t) => t > Number(p[0])).slice(0, Number(p[1])).map((tid) => ({ tid })) },
-      { test: /SELECT tid,fid,subject,username,create_date,posts,views,ok,content_buy FROM bbs_thread/, first: () => ({ ...SEO_THREAD, content_buy: 0 }) },
+      { test: /SELECT tid,fid,subject,username,create_date,last_date,posts,views,ok,content_buy FROM bbs_thread/, first: () => ({ ...SEO_THREAD, content_buy: 0 }) },
       { test: /FROM bbs_forum ORDER BY/, rows: [FORUM1] },
       { test: /bbs_forum_access/, rows: [] },
       { test: /SELECT message_fmt FROM bbs_post WHERE tid = \? ORDER BY pid ASC/, first: { message_fmt: '<p>正文</p>' } },
