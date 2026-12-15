@@ -15,7 +15,7 @@
 | 校验 | 导出后检查文件存在且 > 32 bytes；过小直接失败，避免「备份成功但文件是空的」 |
 
 ```bash
-# 远端全量（默认；自动发现业务表绕过 FTS5，无需手工 --table）
+# 远端全量（默认；自动发现业务表 + 追加 FTS5 结构 DDL，无需手工 --table）
 node scripts/backup-d1.mjs
 # 异地备份：本地落盘 + 上传 R2（fail-soft，上传失败不影响本地成功）
 node scripts/backup-d1.mjs --to-r2
@@ -29,12 +29,23 @@ node scripts/backup-d1.mjs --no-schema
 node scripts/backup-d1.mjs --table bbs_user --table bbs_thread
 ```
 
-### FTS5 虚表限制（已自动绕过）
+### FTS5 虚表（v2.9.63 起备份自包含）
 
-库里 migration `0045_fts_search.sql` 建了 `ft_thread` / `ft_post` 两个 FTS5 虚表，
-`wrangler d1 export`（不带 `--table`）会报 `cannot export databases with Virtual Tables (fts5)`。
-`backup-d1.mjs` 默认先用 `sqlite_master` 发现业务表（排除虚表与 shadow 表），再一次性
-`--table` 多表导出（已验证 57 表 / 3.9MB 成功），无需人工干预。`--local` 模式不做表发现。
+库里 migration `0045_fts_search.sql` 建了 `ft_thread` / `ft_post` 两个 FTS5 **external-content** 虚表。
+`wrangler d1 export` 只要库含虚表就报 `cannot export databases with Virtual Tables (fts5)`（连 `--table ft_thread` 也失败），
+这是 Cloudflare 平台限制。解决方案分两步，最终备份**自包含 FTS 结构、换库恢复后搜索可用**：
+
+1. **备份**：`backup-d1.mjs` 默认先用 `sqlite_master` 发现业务表（排除虚表与 shadow 表）一次性 `--table` 导出，
+   再从 `sqlite_master` 提取 2 张虚表 + 6 个触发器的 `CREATE` DDL（`IF NOT EXISTS`）追加到 `.sql` 末尾。
+   shadow 表（`*_data/_idx/_content/_docsize/_config`）不导——external-content 表的数据本就存于主表，无需备份。
+   `--no-fts` 可关闭 DDL 追加；`--local` / `--table` 自定义清单时不追加。
+2. **恢复**：`restore-d1.mjs` 在导入后自动对库内 FTS 虚表执行 `INSERT INTO ft_*(ft_*) VALUES('rebuild')`，
+   从主表全量重建索引。`--replace` 时触发器 DDL 在 INSERT 之后才建、索引必空，rebuild 是必须的；
+   `data-only` 时存量索引可能与恢复数据漂移，rebuild 同样幂等安全。dry-run 演练也会 rebuild 并提示 FTS 状态。
+
+> FTS5 虚表与 shadow 表在 D1 中**禁止 DROP**（`SQLITE_AUTH`）。`--replace` 的 DROP 阶段已排除
+> `ft_*` / `sqlite_*` / `_cf_*` 内部表；虚表靠 `CREATE ... IF NOT EXISTS` 复用、索引靠 rebuild 重建。
+> 已验证：全新库 `--replace` 恢复后 `ft_thread`/`ft_post` 行数与主表完全一致（51/51、58/58）。
 
 ### 异地 R2（C1）
 
@@ -109,7 +120,7 @@ cd apps/api && node scripts/schema.mjs check-remote   # 若本地已应用同样
 |---|---|---|
 | 备份含 `CREATE TABLE`，目标库已有同表 | `table ... already exists` | **默认 data-only 模式已规避**（过滤建表语句 + `INSERT OR REPLACE`）；若要重建结构用 `--replace` |
 | 备份只有数据（`--no-schema`），演练临时库是空的 | 演练导入失败，跳过行数比对（告警但继续真实恢复） | 先确保目标库结构与备份一致；演练价值有限时可直接恢复并依赖目标库行数校验 |
-| FTS5 虚表 | 整库 `d1 export` 报 `cannot export databases with Virtual Tables (fts5)` | 见上文第 1 节，用 `--table` 逐表导出 |
+| FTS5 虚表 | 整库 `d1 export` 报 `cannot export databases with Virtual Tables (fts5)` | v2.9.63 起备份自动追加 FTS 结构 DDL、恢复自动 rebuild，见第 1 节；`--no-fts` 可退回纯业务表 |
 | 演练/校验覆盖面 | 早期只覆盖 6 张核心表，列名/行数漂移发现不了 | 已扩展到 `schema.sql` 的全部业务表（55 张）；备份里没有的表自动跳过 |
 | `--replace` 用于 data-only 备份 | 演练库为空 → 拿不到对象清单，脚本以退出码 6 中止 | `--replace` 必须用含 `CREATE TABLE` 的备份重新导出 |
 | 非交互终端未加 `--yes` | 以退出码 4 拒绝执行 | CI / 脚本里显式传 `--yes`，不要把"无人值守"等同于"默认同意" |

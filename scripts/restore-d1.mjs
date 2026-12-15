@@ -67,6 +67,40 @@ const isWin = process.platform === 'win32';
 const probeDir = join(tmpdir(), `freeidx-restore-probe-${process.pid}`);
 const workDir = join(tmpdir(), `freeidx-restore-data-${process.pid}`);
 const INVENTORY_SQL = "SELECT type, name FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name";
+/** FTS5 external-content 虚表：数据存于主表（bbs_thread/bbs_post），恢复后须 rebuild 重建索引。 */
+const FTS_TABLES = ['ft_thread', 'ft_post'];
+
+/**
+ * 检测库内存在的 FTS5 虚表并返回表名。
+ * scope: '--local' | '--remote'；persistDir 仅 --local 演练库用。
+ */
+function ftsTablesOf(scope, persistDir) {
+  const args = ['d1', 'execute', dbName, scope, '--json'];
+  if (persistDir) args.push('--persist-to', persistDir);
+  const sql = "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('ft_thread','ft_post')";
+  const rows = wrangler([...args, '--command', sql], { json: true })[0]?.results ?? [];
+  return rows.map((r) => String(r.name)).filter((n) => FTS_TABLES.includes(n));
+}
+
+/**
+ * 重建 FTS5 索引：INSERT INTO ft_*(ft_*) VALUES('rebuild') 从主表全量重建 external-content 索引。
+ * 必要性：--replace 模式下备份的 FTS 触发器 DDL 在 INSERT 之后才执行，导入主表数据时触发器不存在→索引空；
+ *         data-only 模式目标库触发器虽在，但存量索引可能与恢复数据漂移。故两模式导入后都 rebuild（幂等、不动主表）。
+ * 目标库无 FTS 虚表（老库/--no-schema 演练空库）时安全跳过。
+ */
+function rebuildFts(scope, persistDir) {
+  const names = ftsTablesOf(scope, persistDir);
+  if (!names.length) {
+    console.log('[restore-d1] 目标库无 FTS5 虚表，跳过索引重建');
+    return [];
+  }
+  const stmts = names.map((n) => `INSERT INTO ${n}(${n}) VALUES('rebuild');`).join(' ');
+  const base = ['d1', 'execute', dbName, scope];
+  if (persistDir) base.push('--persist-to', persistDir);
+  wrangler([...base, '--command', stmts, '-y']);
+  console.log(`[restore-d1] FTS5 索引已重建：${names.join(', ')}（从主表重建，external-content）`);
+  return names;
+}
 
 /**
  * 校验/演练覆盖的表：以 apps/api/schema.sql 的全部业务表为准（原实现只覆盖 6 张）。
@@ -180,7 +214,16 @@ function buildDataOnlySql(raw) {
 
 /** replace：按依赖顺序 DROP 备份中出现的表（未知表视为叶子，先删）。 */
 function buildDropSql(inventory) {
-  const names = inventory.filter((r) => r.type === 'table').map((r) => r.name);
+  /* FTS5 虚表与其 shadow 表（ft_thread/ft_post + *_data/_idx/_content/_docsize/_config）
+   * 在 D1 里 DROP 会触发 SQLITE_AUTH（内部表受保护）。它们不参与 DROP：
+   * 虚表结构由备份的 CREATE VIRTUAL TABLE IF NOT EXISTS 复用，索引最后由 rebuildFts() 从主表重建。 */
+  const names = inventory
+    .filter((r) => r.type === 'table')
+    .map((r) => r.name)
+    /* 排除两类内部表：① FTS5 虚表/shadow（DROP 触发 SQLITE_AUTH，靠 rebuild 重建）；
+     * ② sqlite_sequence / _cf_METADATA 等 SQLite/D1 系统表（同样禁止 DROP）。
+     * 这些表由 D1 自动管理，DROP 业务表时会自动处理，不能也不需显式删。 */
+    .filter((n) => !n.startsWith('ft_') && !n.startsWith('sqlite_') && !n.startsWith('_cf_'));
   const rank = (n) => {
     const i = DROP_ORDER.indexOf(n);
     return i < 0 ? -1 : i;
@@ -203,8 +246,10 @@ function probeBackup() {
   mkdirSync(probeDir, { recursive: true });
   const base = ['d1', 'execute', dbName, '--local', '--persist-to', probeDir];
   wrangler([...base, '--file', abs, '-y']);
+  /* FTS5：备份导入后演练库若有虚表，rebuild 一次以验证 FTS DDL 生效且索引可从主表重建。 */
+  const ftsTables = rebuildFts('--local', probeDir);
   const inventory = wrangler([...base, '--json', '--command', INVENTORY_SQL], { json: true })[0]?.results ?? [];
-  return { inventory, counts: probeCounts(base, inventory) };
+  return { inventory, counts: probeCounts(base, inventory), ftsTables };
 }
 
 /** 库对象清单（演练基线 / 真实恢复前的目标库快照；scope 为 --local 或 --remote）。 */
@@ -250,6 +295,11 @@ function printInventoryDiff(probe, baseline) {
   for (const t of CORE_TABLES) {
     if (probe.counts[t] === undefined && baselineCounts[t] === undefined) continue;
     console.log(`  ${t}: 备份 ${probe.counts[t] ?? '-'} 行 / 本地基线 ${baselineCounts[t] ?? '-'} 行`);
+  }
+  if (probe.ftsTables?.length) {
+    console.log(`  FTS5 虚表：${probe.ftsTables.join(', ')}（演练库 rebuild 成功，恢复后将自动重建索引）`);
+  } else {
+    console.log('  FTS5 虚表：备份不含 FTS 结构（旧版备份或 --no-fts），恢复后搜索索引不重建');
   }
 }
 
@@ -324,7 +374,7 @@ async function main() {
   }
 
   if (dryRun) {
-    printInventoryDiff(probe ?? { inventory: [], counts: {} }, localInventory());
+    printInventoryDiff(probe ?? { inventory: [], counts: {}, ftsTables: [] }, localInventory());
     console.log('[restore-d1] 演练结束：未对远端或本地业务库做任何写入');
     return;
   }
@@ -352,6 +402,10 @@ async function main() {
     console.log(`[restore-d1] data-only：导入 ${dataSql.split('\n').length} 条 INSERT OR REPLACE`);
     wrangler(['d1', 'execute', dbName, '--file', tmp, '-y', scope]);
   }
+  /* FTS5：两种模式导入后都重建索引。--replace 时触发器 DDL 在 INSERT 之后才建，索引必空；
+   * data-only 时目标库触发器虽在，但存量索引可能与恢复数据漂移。rebuild 幂等且不动主表。 */
+  rebuildFts(scope);
+
   console.log('[restore-d1] 导入完成，开始 SELECT COUNT(*) 校验…');
 
   const after = countTables(scope);

@@ -11,9 +11,12 @@
  *  注：默认导出含 CREATE TABLE；restore-d1.mjs 默认以 data-only（过滤建表语句）恢复，
  *  两者配套才可用——详见 docs/BACKUP_RESTORE.md。
  *
- * FTS5 绕过：库含 ft_thread/ft_post 虚表，整库 d1 export 会报
- * "cannot export databases with virtual tables (like FTS5)"。默认先用 sqlite_master 发现
- * 业务表（排除虚表/shadow 表），再一次性 --table 多表导出（已验证 57 表 3.9MB 成功）。
+ * FTS5 自包含（v2.9.63）：库含 ft_thread/ft_post 虚表，整库 d1 export 会报
+ * "cannot export databases with virtual tables (like FTS5)"（连 --table ft_thread 也失败）。
+ * 默认先用 sqlite_master 发现业务表（排除虚表/shadow 表），一次性 --table 多表导出，
+ * 再把虚表 + 触发器的 CREATE DDL 从 sqlite_master 追加到备份末尾（shadow 表不导，靠恢复时 rebuild）。
+ * 这样备份自包含 FTS 结构：换全新库 --replace 恢复后，restore-d1.mjs 执行 rebuild 即可让搜索复活。
+ * --no-fts 可关闭 DDL 追加（退回仅业务表数据）。
  *
  * C1 异地 R2：桶 freeidx-files、前缀 d1-backups/（与 tmp/ 生命周期规则隔离）；
  * 凭据优先环境变量 CF_API_TOKEN / CF_ACCOUNT_ID，缺省读项目根 .cf_token / .cf_account；
@@ -21,7 +24,7 @@
  * 默认 fail-soft（R2 失败只告警、退出码仍 0），加 --r2-strict 时 R2 失败以退出码 4 结束供 CI 告警。
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, existsSync, appendFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -41,6 +44,7 @@ try {
 const args = process.argv.slice(2);
 const isLocal = args.includes('--local');
 const noSchema = args.includes('--no-schema');
+const noFts = args.includes('--no-fts');
 const toR2 = args.includes('--to-r2');
 const r2Strict = args.includes('--r2-strict');
 const tableIdx = args.indexOf('--table');
@@ -83,6 +87,40 @@ function discoverTables() {
   return names;
 }
 
+/**
+ * FTS5 自包含：从 sqlite_master 取 FTS 虚表 + 触发器的 CREATE DDL，追加到备份末尾。
+ * - 只取 CREATE VIRTUAL TABLE（name IN ft_thread/ft_post）与 CREATE TRIGGER（name LIKE ft_%）；
+ * - shadow 表（*_data/_idx/_content/_docsize/_config）不导——它们是虚表内部存储，恢复时 rebuild 自动重建；
+ * - external-content 虚表的数据本就存于主表（bbs_thread/bbs_post），故无需导 FTS 数据，只导结构。
+ * 返回追加的对象数（0 表示库里无 FTS，如 --local 空库）。失败抛出由调用方降级为非致命告警。
+ */
+function appendFtsDdl(file) {
+  /* type IN 过滤 + sql IS NOT NULL 排除自动索引；order 保证虚表在触发器前。 */
+  const sql = "SELECT type,name,sql FROM sqlite_master " +
+    "WHERE sql IS NOT NULL AND ((type='table' AND name IN ('ft_thread','ft_post')) " +
+    "OR (type='trigger' AND name LIKE 'ft_%')) ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name";
+  const r = runWrangler(['d1', 'execute', dbName, '--remote', '--json', '--command', sql], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (r.status !== 0) throw new Error(`查询 FTS DDL 失败：wrangler 退出码 ${r.status}`);
+  const raw = String(r.stdout || '');
+  const parsed = JSON.parse(raw.slice(raw.indexOf('[')));
+  const rows = (parsed[0]?.results || []).filter((x) => /^CREATE\s+(VIRTUAL\s+TABLE|TRIGGER)/i.test(String(x.sql || '').trim()));
+  if (!rows.length) return 0;
+  const block = [
+    '',
+    '-- ===== FTS5 结构（v2.9.63 自包含；external-content，数据在主表，恢复时 rebuild）=====',
+    ...rows.map((x) => {
+      let ddl = String(x.sql).trim().replace(/;?\s*$/, '');
+      /* 虚表加 IF NOT EXISTS：--replace 时目标库可能已有 FTS 虚表（D1 不允许 DROP），避免撞 already exists。
+       * 触发器 sqlite_master 里本就带 IF NOT EXISTS（0045 迁移建的），无需改。 */
+      ddl = ddl.replace(/^CREATE\s+VIRTUAL\s+TABLE\s+(?!IF\s+NOT\s+EXISTS)/i, 'CREATE VIRTUAL TABLE IF NOT EXISTS ');
+      return `${ddl};`;
+    }),
+    '',
+  ].join('\n');
+  appendFileSync(file, block, 'utf8');
+  return rows.length;
+}
+
 mkdirSync(outDir, { recursive: true });
 const ts = new Date().toISOString().replace(/[-:]/g, '').slice(0, 14);
 const out = join(outDir, `${dbName}-${ts}.sql`);
@@ -123,6 +161,23 @@ try {
 if (size < 32) {
   console.error(`[backup-d1] 导出文件异常过小（${size} bytes）：${out}`);
   process.exit(3);
+}
+
+/* FTS5 自包含：远端默认全量导出后，把虚表+触发器 DDL 追加到备份末尾。
+ * 仅标准远端备份追加；--local（本地库未必有 FTS）、--table（用户自定义清单）、
+ * --no-fts 三种情况保持原样。追加失败只告警（备份主体已成功），不阻断 R2 上传。 */
+if (!noFts && !isLocal && !explicitTables.length) {
+  try {
+    const n = appendFtsDdl(out);
+    if (n > 0) {
+      size = statSync(out).size;
+      console.log(`[backup-d1] FTS5 结构已追加：${n} 个 DDL（虚表+触发器；shadow 表靠恢复时 rebuild）`);
+    } else {
+      console.log('[backup-d1] 库内未发现 FTS5 虚表，跳过结构追加');
+    }
+  } catch (err) {
+    console.warn('[backup-d1] FTS5 DDL 追加失败（备份主体仍有效）：', err instanceof Error ? err.message : String(err));
+  }
 }
 
 /* D2 轮转：只匹配同库名的 `<db>-*.sql`，按文件名时间戳倒序保留最近 KEEP 份。
