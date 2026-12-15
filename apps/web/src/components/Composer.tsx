@@ -44,7 +44,12 @@ function useIsDark(): boolean {
   );
   useEffect(() => {
     const el = document.documentElement;
-    const mo = new MutationObserver(() => setDark(el.classList.contains('dark')));
+    /* 值比较：扩展/主题脚本可能高频改 <html class>，setDark 同值会触发无谓重渲染，
+       叠加编辑器输入即成卡顿源；只有 dark 真的翻转才更新 state。 */
+    const mo = new MutationObserver(() => {
+      const next = el.classList.contains('dark');
+      setDark((prev) => (prev === next ? prev : next));
+    });
     mo.observe(el, { attributes: true, attributeFilter: ['class'] });
     return () => mo.disconnect();
   }, []);
@@ -697,6 +702,9 @@ export function Composer(props: ComposerProps) {
   return (
     <div
       className="composer-root rounded-[4px] border border-input-line bg-card transition-colors focus-within:border-[#a0cfff] focus-within:ring-3 focus-within:ring-[rgba(64,158,255,0.25)]"
+      /* 代码块高亮的全局 observer 跳过本容器：编辑器/源码预览内的 <pre> 随输入高频重建，
+         增强会造成打字卡死（详见 lib/code-block.ts 的 EDIT_SCOPE 说明）。 */
+      data-code-editor="1"
       style={{ ['--composer-toolbar-h' as string]: `${toolbarH}px` }}
       onKeyDown={handleSwitchHotkey}
     >

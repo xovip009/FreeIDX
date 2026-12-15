@@ -11,7 +11,7 @@
  * - 覆盖：全局监听 body 子树，PostCard / ThreadPage / 私信 / 后台等所有 dangerouslySetInnerHTML 渲染点通吃，
  *   包括 React Query 异步回填后的二次渲染。
  */
-import { tokenizeCode } from '@freeidx/shared';
+import { tokenizeCode, CODE_EDITOR_SELECTOR } from '@freeidx/shared';
 import { uiT } from './api';
 
 const ENHANCED = 'data-code-enhanced';
@@ -19,6 +19,14 @@ const WRAP = 'code-block-wrap';
 const BTN = 'code-copy-btn';
 /** language-xxx → xxx */
 const LANG_RE = /language-([\w+#-]+)/;
+
+/**
+ * 编辑态排除：发帖/编辑页的源码预览 (<pre class="post-body">) 与 TipTap 编辑器会随每次按键
+ * 重写 DOM。若全局 observer 对这些节点做增强，扫描 + 重建会在打字时高频重入，浏览器扩展
+ * （翻译/广告拦截等）再注入 DOM 时进一步放大，最终把主线程占满 → Chrome 报「页面无响应」。
+ * 代码块高亮的价值在阅读态；编辑态一律跳过，既消除卡顿源，也不触碰编辑器铁律。
+ */
+const isEditRegion = (el: Element): boolean => !!el.closest(CODE_EDITOR_SELECTOR);
 
 /** 把 code 元素的纯文本按 token 重建为高亮 DOM（无 innerHTML） */
 function paint(code: HTMLElement, text: string, lang: string): void {
@@ -85,18 +93,42 @@ function enhance(pre: HTMLElement): void {
   }
 }
 
-/** 扫描当前 DOM 中所有未增强的代码块 */
+/** 扫描当前 DOM 中所有未增强的代码块（编辑态排除，防止打字时增强重入） */
 function scan(root: ParentNode = document): void {
   root.querySelectorAll('pre').forEach((el) => {
-    if (el instanceof HTMLElement && !el.hasAttribute(ENHANCED)) enhance(el);
+    if (el instanceof HTMLElement && !el.hasAttribute(ENHANCED) && !isEditRegion(el)) enhance(el);
   });
 }
 
-/** 模块求值期启动：首屏即时扫一次 + 子树变化增量扫 */
+/**
+ * 模块求值期启动：首屏即时扫一次 + 子树变化增量扫。
+ *
+ * 性能加固（针对带 DOM 注入类扩展的 Chrome 出现的「页面无响应」）：
+ *  1) 防抖：一个任务周期内多次 DOM 变化合并为一次 rAF 扫描，扩展高频注入不再逐次全页 querySelectorAll；
+ *  2) 自变更过滤：增强自身产生的节点增删（wrap/btn/replaceChildren）先 disconnect  observer，
+ *     避免自己触发自己形成 ping-pong；
+ *  3) 编辑态排除：见 isEditRegion，发帖页源码预览/编辑器内的 pre 永不增强。
+ */
 export function installCodeBlocks(): () => void {
   if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return () => undefined;
   scan();
-  const obs = new MutationObserver(() => scan());
+  let scheduled = false;
+  const schedule = () => {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(() => {
+      scheduled = false;
+      obs.disconnect();
+      try {
+        scan();
+      } finally {
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+    });
+  };
+  const obs = new MutationObserver(schedule);
   obs.observe(document.body, { childList: true, subtree: true });
-  return () => obs.disconnect();
+  return () => {
+    obs.disconnect();
+  };
 }
