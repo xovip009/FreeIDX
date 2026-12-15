@@ -279,6 +279,7 @@ export function Composer(props: ComposerProps) {
      传入稳定的 deps 后，只有真正影响初始化的配置变化才重建编辑器；回调仍走 options.current
      转接，始终是最新的闭包，不会拿到旧值。 */
   const videoRemoveLabel = t('video_remove');
+  mark('composer:useeditor-before');
   const editor = useEditor({
     extensions: [
       StarterKit.configure({ link: { openOnClick: false, autolink: true } }),

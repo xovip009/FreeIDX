@@ -23,7 +23,7 @@
  * UI 自检守望：页面每 2s 通过 postMessage 送心跳（含最后步骤面包屑与构建指纹）。
  * 本线程独立于页面主线程，即使页面被同步长任务占满仍能定时检查并向 /api/diag 上报。
  */
-const VERSION = 'freeidx-v2.9.65';
+const VERSION = 'freeidx-v2.9.66';
 const STATIC_CACHE = 'freeidx-static';
 const STATIC_MAX = 120;
 const SHELL = ['/', '/manifest.webmanifest'];
@@ -126,12 +126,59 @@ const WD_TIMEOUT_MS = 9000;
 const WD_FORGET_MS = 60000;
 const wdClients = new Map();
 
+/**
+ * 合并两段面包屑：心跳带 sessionStorage 全量，WD_MARK 带实时增量（卡死在心跳间隙时的最后一步）。
+ * 按 t+s 去重后保留最近 40 条，避免重复刷屏。
+ */
+function mergeBc(oldBc, newBc) {
+  const seen = new Set();
+  const out = [];
+  for (const c of [...(Array.isArray(oldBc) ? oldBc : []), ...(Array.isArray(newBc) ? newBc : [])]) {
+    if (!c || typeof c.s !== 'string') continue;
+    const k = `${c.t}:${c.s}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(c);
+  }
+  out.sort((a, b) => (a.t || 0) - (b.t || 0));
+  return out.slice(-40);
+}
+
 self.addEventListener('message', (e) => {
   const d = e.data;
-  if (!d || d.type !== 'WD_HEARTBEAT') return;
+  if (!d) return;
   const id = (e.source && e.source.id) || 'unknown';
-  // 收到心跳即证明主线程活着，重置「已上报」标记；后台标签页只更新状态不参与判定
-  wdClients.set(id, { ...d, last: Date.now(), visible: d.visibility !== 'hidden', reported: false });
+  if (d.type === 'WD_HEARTBEAT') {
+    // 收到心跳即证明主线程活着，重置「已上报」标记；后台标签页只更新状态不参与判定
+    const prev = wdClients.get(id);
+    wdClients.set(id, {
+      ...d,
+      build: d.build || (prev && prev.build),
+      chunk: d.chunk || (prev && prev.chunk),
+      bc: mergeBc(prev && prev.bc, d.bc),
+      last: Date.now(),
+      visible: d.visibility !== 'hidden',
+      reported: false,
+    });
+    return;
+  }
+  if (d.type === 'WD_MARK') {
+    // 实时增量：不刷新 last（只有心跳才算「活着」），仅累积步骤与版本指纹。
+    // 卡死在两次心跳之间时，SW 手里已有最后一步；下次 wdTick 超时上报即可带出。
+    const prev = wdClients.get(id) || {};
+    wdClients.set(id, {
+      ...prev,
+      vid: d.vid || prev.vid,
+      csrf: d.csrf || prev.csrf,
+      path: d.path || prev.path,
+      build: d.build || prev.build,
+      chunk: d.chunk || prev.chunk,
+      last: prev.last || Date.now(),
+      visible: prev.visible !== false && d.visibility !== 'hidden',
+      reported: !!prev.reported,
+      bc: mergeBc(prev.bc, [{ t: d.t, s: d.step }]),
+    });
+  }
 });
 
 function wdTick() {
@@ -143,7 +190,7 @@ function wdTick() {
     }
     if (!s.visible || s.reported || now - s.last <= WD_TIMEOUT_MS) continue;
     s.reported = true;
-    const detail = JSON.stringify({ path: s.path, build: s.build, bc: s.bc, client: id });
+    const detail = JSON.stringify({ path: s.path, build: s.build, chunk: s.chunk, bc: s.bc, client: id });
     fetch('/api/diag', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-CSRF-Token': String(s.csrf || '') },

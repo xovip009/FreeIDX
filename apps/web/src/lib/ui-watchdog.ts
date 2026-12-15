@@ -57,6 +57,8 @@ export function mark(step: string): void {
   } catch {
     /* 隐私模式/禁用存储时退化为仅内存，不影响页面 */
   }
+  /* 实时推 SW：卡死在心跳间隙时也能保住最后一步；独立于 sessionStorage 写入成败 */
+  pushMark(s, now);
 }
 
 function visitorId(): string {
@@ -81,6 +83,42 @@ function buildId(): string {
     return __COMMIT_SHA__ || __APP_VERSION__ || '';
   } catch {
     return '';
+  }
+}
+
+/** 当前实际加载的入口 chunk 名（用于确认用户是否拿到新版；旧 SW 缓存会停留旧 chunk） */
+function chunkId(): string {
+  try {
+    const entry = performance
+      .getEntriesByType('resource')
+      .find((e) => /\/assets\/index-[A-Za-z0-9_-]+\.js(?:[?#]|$)/.test(e.name));
+    return entry ? /\/assets\/([^?#]+\.js)/.exec(entry.name)?.[1] ?? '' : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 把步骤实时推给 SW（不等待 2s 心跳）：主线程一旦卡死，最后一步仍留在 SW 独立线程里，
+ * 超时上报时即可带出。SW 未接管（首访）时静默降级为纯 sessionStorage + 心跳。
+ */
+function pushMark(step: string, t: number): void {
+  try {
+    const sw = navigator.serviceWorker?.controller;
+    if (!sw) return;
+    sw.postMessage({
+      type: 'WD_MARK',
+      step,
+      t,
+      build: buildId(),
+      chunk: chunkId(),
+      path: location.pathname,
+      csrf: csrfToken(),
+      vid: visitorId(),
+      visibility: document.visibilityState,
+    });
+  } catch {
+    /* SW 通道不可用时静默降级为无实时打点 */
   }
 }
 
@@ -144,6 +182,7 @@ function heartbeat(): void {
       csrf,
       path: location.pathname,
       build: buildId(),
+      chunk: chunkId(),
       visibility: document.visibilityState,
       bc: readCrumbs(),
     });
@@ -157,7 +196,8 @@ let installed = false;
 export function installUiWatchdog(): () => void {
   if (installed) return () => undefined;
   installed = true;
-  mark('watchdog:install');
+  /* 首条面包屑即带 chunk 指纹：直接看出用户跑的是哪一版 bundle（旧 SW 缓存会停留旧 chunk） */
+  mark(`watchdog:install:${chunkId() || 'unknown'}`);
 
   const onVisible = () => {
     if (document.visibilityState === 'visible') {

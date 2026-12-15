@@ -63,6 +63,7 @@ const plainText = (html: string) => html.replace(/<[^>]*>/g, '').replace(/&nbsp;
  *  版块两级（0018）：一级 + 二级分开选 —— 先在一级列表里选父版块，有二级版块时再进二级列表选目标版块；
  *  一级版块本身没有二级版块则一步到位，提交时 fid 才确定。 */
 export function ComposePage() {
+  mark('compose:render');
   const t = useT();
   /* 版块名多语言（0027）：按当前界面语言取词 */
   const fname = useForumName();

@@ -17,7 +17,7 @@ import { pageNameOfPath } from './lib/theme/page-of-path';
 import { reloadForNewAssets } from './lib/chunk-reload';
 import { installThreadPrefetch } from './lib/prefetch-thread';
 import { installNavPrefetch } from './lib/prefetch-nav';
-import { installUiWatchdog } from './lib/ui-watchdog';
+import { installUiWatchdog, mark } from './lib/ui-watchdog';
 import { installCodeBlocks } from './lib/code-block';
 import './styles/globals.css';
 
@@ -36,8 +36,10 @@ console.log(
  */
 window.addEventListener('vite:preloadError', (e) => {
   e.preventDefault();
+  mark('boot:preload-error');
   reloadForNewAssets();
 });
+mark('boot:module-eval');
 
 /**
  * 首屏并行（性能项 C1）：bootstrap 与「主题 + 词典」同时发起。
@@ -45,19 +47,22 @@ window.addEventListener('vite:preloadError', (e) => {
  * (主题 ‖ 词典) → render → bootstrap → 内容。提前到这里后两者并行，挂载时通常已就绪。
  * load() 自身有单飞保护，Layout 的 useEffect 仍会兜底（首载失败重试 / HMR），不会重复请求。
  */
-void useAuth.getState().load();
+mark('boot:auth-load-start');
+void useAuth.getState().load().then(() => mark('boot:auth-load-done')).catch(() => mark('boot:auth-load-fail'));
 
 /**
  * UI 自检守望（模块求值期即启动）：面包屑 + 长任务 + SW 独立线程心跳。
  * 主线程真被占满时页面自身无法上报，由 SW 代报；全链路 fail-soft。
  */
 installUiWatchdog();
+mark('boot:watchdog-installed');
 
 /**
  * 正文代码块增强（A2）：语法高亮 + 一键复制。模块求值期装一次全局 MutationObserver，
  * 覆盖所有正文渲染点与异步回填；纯 DOM 层，不碰编辑器互转与写时定稿。
  */
 installCodeBlocks();
+mark('boot:codeblocks-installed');
 
 /**
  * 右栏排行预取（性能项）：首页右栏的「总排行 / 新会员」是两份与 bootstrap 完全独立的数据，
@@ -89,6 +94,7 @@ installNavPrefetch();
  * 主题模块（基底 light 为静态引入）一到位就按路径预取，chunk 与词典同批下载，少一个 RTT。
  */
 void (async () => {
+  mark('boot:resolve-start');
   const themePromise = resolveActiveTheme();
   /* 后台是独立外壳（自带懒加载树），不参与前台页面 chunk 预取 */
   if (!window.location.pathname.startsWith('/admin')) {
@@ -100,6 +106,7 @@ void (async () => {
     themePromise,
     loadLocaleBundle(initialLocale()).catch(() => undefined),
   ]);
+  mark('boot:assets-ready-pre-render');
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <QueryClientProvider client={queryClient}>
