@@ -1,5 +1,18 @@
 [
   {
+    "tagName": "v2.9.67",
+    "name": "FreeIDX v2.9.67",
+    "htmlUrl": "https://github.com/xovip009/FreeIDX/releases/tag/v2.9.67",
+    "changelogPath": ".github/releases/changelog/v2.9.67.md",
+    "publishedAt": "2026-12-16T21:10:50+08:00",
+    "createdAt": "2026-12-16T21:10:50+08:00",
+    "updatedAt": "2026-12-16T21:10:50+08:00",
+    "targetCommitish": "5891f7a9be46164fb3f987c9623b50395f48c0e3",
+    "authorLogin": "xovip009",
+    "draft": false,
+    "prerelease": false
+  },
+  {
     "tagName": "v2.9.66",
     "name": "FreeIDX v2.9.66",
     "htmlUrl": "https://github.com/xovip009/FreeIDX/releases/tag/v2.9.66",
