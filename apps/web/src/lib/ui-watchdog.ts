@@ -61,6 +61,41 @@ export function mark(step: string): void {
   pushMark(s, now);
 }
 
+/**
+ * 全局观察器/事件订阅专用打点：按标签独立计窗，只有「异常高频」才落面包屑。
+ *
+ * 与 mark() 的区别：mark() 用全局 lastMark 做 1s 节流，多个不同标签交替触发会互相绕过；
+ * 这里每个标签有独立 2s 窗口与计数器，正常浏览（滚动、hover）零噪音，
+ * 只有窗口内触发达阈值才落一条 `obs:{label}:x{N}`，之后每翻 4 倍再落一条（x6/x24/x96）。
+ * 目的：扩展注入 DOM 引发的全局观察器风暴能精确定位到具体组件，
+ * 而打点本身不做 DOM 操作、不 setState、不触发 React 渲染，绝不当新的风暴源。
+ */
+const TICK_WINDOW_MS = 2000;
+const TICK_THRESHOLD = 6;
+const tickStats = new Map<string, { win: number; n: number; logged: number }>();
+
+export function observeTick(label: string, threshold = TICK_THRESHOLD): void {
+  const now = Date.now();
+  const win = Math.floor(now / TICK_WINDOW_MS);
+  const key = String(label).slice(0, 48);
+  let st = tickStats.get(key);
+  if (!st || st.win !== win) {
+    st = { win, n: 0, logged: 0 };
+    tickStats.set(key, st);
+  }
+  st.n += 1;
+  if (st.n < threshold) return;
+  // 首次达阈值 + 之后每翻 4 倍落一条：单窗口 ≤ ~3 条，不挤掉关键步骤面包屑
+  if (st.n === threshold || st.n >= st.logged * 4) {
+    st.logged = st.n;
+    mark(`obs:${key}:x${st.n}`);
+  }
+  // Map 标签数量有限（编译期常量），仅作保险防止极端情况下的无界增长
+  if (tickStats.size > 64) {
+    for (const [k, v] of tickStats) if (v.win < win - 1) tickStats.delete(k);
+  }
+}
+
 function visitorId(): string {
   try {
     return localStorage.getItem(VID_KEY) || 'anon';

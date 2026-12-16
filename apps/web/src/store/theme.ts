@@ -10,6 +10,7 @@ import { create } from 'zustand';
 import { useEffect, useMemo } from 'react';
 import { useAuth } from './auth';
 import { themedAsset } from '../lib/asset-url';
+import { observeTick } from '../lib/ui-watchdog';
 
 export interface LightSlide {
   name: string;
@@ -336,6 +337,7 @@ export function useApplyTheme(cfg: LightConfig) {
     const root = document.documentElement;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const apply = () => {
+      observeTick('theme-apply');
       const night =
         cfg.darkMode &&
         (mode === 'night' ||

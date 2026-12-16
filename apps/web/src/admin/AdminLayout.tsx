@@ -12,6 +12,7 @@ import { Link, NavLink, Outlet, useLocation } from 'react-router';
 import { GroupId, type AdminKey } from '@freeidx/shared';
 import { useAuth } from '../store/auth';
 import { Avatar } from '../components/Avatar';
+import { observeTick } from '../lib/ui-watchdog';
 import { Icon, type IconName } from '../components/icons';
 import { useAdminDictReady, useAdminT, type AdminT } from './t';
 import { Card, ErrorState, cx } from './ui';
@@ -123,7 +124,10 @@ function ScrollTopButton() {
   const t = useAdminT();
   const [show, setShow] = useState(false);
   useEffect(() => {
-    const onScroll = () => setShow(window.scrollY > 0);
+    const onScroll = () => {
+      observeTick('admin-gotop:scroll', 40);
+      setShow(window.scrollY > 0);
+    };
     window.addEventListener('scroll', onScroll, { passive: true });
     onScroll();
     return () => window.removeEventListener('scroll', onScroll);

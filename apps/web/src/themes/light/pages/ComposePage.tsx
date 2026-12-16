@@ -23,7 +23,7 @@ import { Icon } from '../../../components/icons';
 import { useAuth } from '../../../store/auth';
 import { useContentLangMode } from '../../../store/contentLang';
 import { useLight } from '../../../store/theme';
-import { mark } from '../../../lib/ui-watchdog';
+import { mark, observeTick } from '../../../lib/ui-watchdog';
 import { useAuthModal } from '../../../store/authModal';
 import { useForumName, useLocalizedSetting, useT } from '../../../lib/i18n';
 
@@ -64,6 +64,7 @@ const plainText = (html: string) => html.replace(/<[^>]*>/g, '').replace(/&nbsp;
  *  一级版块本身没有二级版块则一步到位，提交时 fid 才确定。 */
 export function ComposePage() {
   mark('compose:render');
+  observeTick('compose:render-rate', 8);
   const t = useT();
   /* 版块名多语言（0027）：按当前界面语言取词 */
   const fname = useForumName();

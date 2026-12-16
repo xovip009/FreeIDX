@@ -12,6 +12,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useLocation } from 'react-router';
 import { apiGet } from '../lib/api';
+import { observeTick } from '../lib/ui-watchdog';
 import { Icon } from './icons';
 import { useT } from '../lib/i18n';
 import { useLight } from '../store/theme';
@@ -123,7 +124,10 @@ export function VisitStats() {
       if (!pending && observer) { observer.disconnect(); observer = null; }
     };
 
-    observer = new MutationObserver(() => { if (latest) apply(latest); });
+    observer = new MutationObserver(() => {
+      observeTick('visitstats-mo');
+      if (latest) apply(latest);
+    });
     observer.observe(document.body, { childList: true, subtree: true });
 
     const timer = window.setTimeout(async () => {

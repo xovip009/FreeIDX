@@ -24,6 +24,7 @@ import type { ThreadDetail } from '@freeidx/shared';
 import { apiGet } from './api';
 import { queryClient } from './query-client';
 import { useAuth } from '../store/auth';
+import { observeTick } from './ui-watchdog';
 
 /** 悬停意图判定阈值（ms） */
 const HOVER_DELAY_MS = 120;
@@ -138,6 +139,7 @@ function schedule(t: Target): void {
 }
 
 function onPointerOver(e: PointerEvent): void {
+  observeTick('prefetch-thread:hover', 40);
   if (e.pointerType === 'touch') return;
   const t = targetOf(e.target);
   if (t) schedule(t);

@@ -13,6 +13,7 @@
  */
 import { tokenizeCode, CODE_EDITOR_SELECTOR } from '@freeidx/shared';
 import { uiT } from './api';
+import { observeTick } from './ui-watchdog';
 
 const ENHANCED = 'data-code-enhanced';
 const WRAP = 'code-block-wrap';
@@ -114,6 +115,7 @@ export function installCodeBlocks(): () => void {
   scan();
   let scheduled = false;
   const schedule = () => {
+    observeTick('codeblock-mo');
     if (scheduled) return;
     scheduled = true;
     requestAnimationFrame(() => {

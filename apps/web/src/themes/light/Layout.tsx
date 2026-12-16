@@ -12,6 +12,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { GroupId, AVAILABLE_LOCALES, NATIVE_LANG_NAMES, forumIconOf, siteTitleOf } from '@freeidx/shared';
 import { useAuth } from '../../store/auth';
+import { observeTick } from '../../lib/ui-watchdog';
 import { useAuthModal } from '../../store/authModal';
 import { AuthModal } from '../../components/AuthModal';
 import {
@@ -164,7 +165,10 @@ function GoTop() {
   const t = useT();
   const [show, setShow] = useState(false);
   useEffect(() => {
-    const onScroll = () => setShow(window.scrollY > 80);
+    const onScroll = () => {
+      observeTick('layout-gotop:scroll', 40);
+      setShow(window.scrollY > 80);
+    };
     onScroll();
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);

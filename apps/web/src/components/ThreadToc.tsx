@@ -19,6 +19,7 @@ import { useT } from '../lib/i18n';
 import { useAuth } from '../store/auth';
 import { cx } from './ui';
 import { Icon } from './icons';
+import { observeTick } from '../lib/ui-watchdog';
 
 /** bootstrap ext.toc 载荷（apps/api/src/extensions/toc.ts publicTocConfig） */
 interface TocExt {
@@ -111,6 +112,7 @@ export function ThreadToc({ sourceId, post }: { sourceId: string; post?: PostIte
       setActive((prev) => (prev === idx ? prev : idx));
     };
     const onScroll = (): void => {
+      observeTick('toc:scroll', 40);
       if (!raf) raf = requestAnimationFrame(measure);
     };
     measure();

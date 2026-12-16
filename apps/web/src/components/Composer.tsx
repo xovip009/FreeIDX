@@ -17,7 +17,7 @@ import { fileToWebp, fileToWebpThumb, fileToWebpWide } from '../lib/image';
 import { useT } from '../lib/i18n';
 import { useAuth } from '../store/auth';
 import { useLight } from '../store/theme';
-import { mark } from '../lib/ui-watchdog';
+import { mark, observeTick } from '../lib/ui-watchdog';
 import { Turnstile, turnstileDisabled, type TurnstileStatus } from './Turnstile';
 import { VideoEmbed } from './VideoEmbed';
 import { Button, Modal } from './ui';
@@ -47,6 +47,7 @@ function useIsDark(): boolean {
     /* 值比较：扩展/主题脚本可能高频改 <html class>，setDark 同值会触发无谓重渲染，
        叠加编辑器输入即成卡顿源；只有 dark 真的翻转才更新 state。 */
     const mo = new MutationObserver(() => {
+      observeTick('composer-dark-mo');
       const next = el.classList.contains('dark');
       setDark((prev) => (prev === next ? prev : next));
     });
@@ -241,6 +242,7 @@ export function Composer(props: ComposerProps) {
     const el = toolbarRef.current;
     if (!el) return;
     const update = () => {
+      observeTick('composer-toolbar-ro');
       const h = el.offsetHeight;
       setToolbarH((prev) => (prev === h ? prev : h));
     };
@@ -280,6 +282,7 @@ export function Composer(props: ComposerProps) {
      转接，始终是最新的闭包，不会拿到旧值。 */
   const videoRemoveLabel = t('video_remove');
   mark('composer:useeditor-before');
+  observeTick('composer:useeditor-rate', 8);
   const editor = useEditor({
     extensions: [
       StarterKit.configure({ link: { openOnClick: false, autolink: true } }),

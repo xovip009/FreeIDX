@@ -11,6 +11,7 @@
 import { useEffect } from 'react';
 import { useAuth } from '../store/auth';
 import { useLight } from '../store/theme';
+import { observeTick } from '../lib/ui-watchdog';
 
 export function DisplayWatermark() {
   const { imageWatermark, imageWatermarkText } = useLight();
@@ -56,6 +57,7 @@ export function DisplayWatermark() {
     schedule();
     /* 只在正文区域发生 DOM 变化时重扫，编辑器输入不再触发全文档 querySelectorAll */
     const obs = new MutationObserver((records) => {
+      observeTick('watermark-mo');
       if (records.some((r) => {
         const target = r.target;
         return target instanceof Element && !!target.closest('.post-body') && !isEditor(target);

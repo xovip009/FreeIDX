@@ -13,7 +13,7 @@ import { PageLoading } from './components/PageLoading';
 import { ThemeLayout } from './lib/theme/layout';
 import { ThemeRoute } from './lib/theme/route';
 import { lazyPage } from './lib/lazy-page';
-import { mark } from './lib/ui-watchdog';
+import { mark, observeTick } from './lib/ui-watchdog';
 
 /*
  * 路由级代码分割（§10.2）：前台页面已随「简蓝主题」迁至 apps/web/src/themes/light/pages/，
@@ -180,6 +180,7 @@ function DeviceGate({ children }: { children: ReactNode }) {
 
 export function App() {
   mark('app:render');
+  observeTick('app:render-rate', 40);
   const { pathname } = useLocation();
   /* 浏览器标签页图标：后台「基础设置」上传的 favicon（全局 setting 下发，前后台路由共用本组件）。
      index.html 里不预置 link，上传前保持无图标现状，上传后动态注入/更新。 */

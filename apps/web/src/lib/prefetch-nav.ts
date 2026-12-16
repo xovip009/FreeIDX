@@ -13,6 +13,7 @@
 import { apiGet } from './api';
 import { queryClient } from './query-client';
 import { useAuth } from '../store/auth';
+import { observeTick } from './ui-watchdog';
 
 const HOVER_DELAY_MS = 120;
 const MAX_GUEST = 12;
@@ -118,6 +119,7 @@ function schedule(t: Target): void {
 }
 
 function onPointerOver(e: PointerEvent): void {
+  observeTick('prefetch-nav:hover', 40);
   if (e.pointerType === 'touch') return;
   const t = targetOf(e.target);
   if (t) schedule(t);

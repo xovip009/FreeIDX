@@ -7,6 +7,7 @@
  */
 import { useEffect, useState } from 'react';
 import { readingProgressPercent } from '@freeidx/shared';
+import { observeTick } from '../lib/ui-watchdog';
 
 export function ReadingProgress({ sourceId }: { sourceId: string }) {
   const [pct, setPct] = useState(0);
@@ -34,6 +35,7 @@ export function ReadingProgress({ sourceId }: { sourceId: string }) {
       setPct((prev) => (prev === next ? prev : next));
     };
     const onScroll = (): void => {
+      observeTick('readprog:scroll', 40);
       if (!raf) raf = requestAnimationFrame(measure);
     };
     measure();
