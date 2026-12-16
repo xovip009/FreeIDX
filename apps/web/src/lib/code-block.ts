@@ -14,6 +14,12 @@
 import { tokenizeCode, CODE_EDITOR_SELECTOR } from '@freeidx/shared';
 import { uiT } from './api';
 import { observeTick } from './ui-watchdog';
+import {
+  registerEnhancer,
+  isEnhancePaused,
+  withEnhancePaused,
+  hasAddedMatching,
+} from './dom-enhance-guard';
 
 const ENHANCED = 'data-code-enhanced';
 const WRAP = 'code-block-wrap';
@@ -112,25 +118,30 @@ function scan(root: ParentNode = document): void {
  */
 export function installCodeBlocks(): () => void {
   if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return () => undefined;
-  scan();
+  withEnhancePaused(() => scan()); // 首屏即时扫一次，纳入统一静默窗口
   let scheduled = false;
   const schedule = () => {
-    observeTick('codeblock-mo');
     if (scheduled) return;
     scheduled = true;
     requestAnimationFrame(() => {
       scheduled = false;
-      obs.disconnect();
-      try {
-        scan();
-      } finally {
-        obs.observe(document.body, { childList: true, subtree: true });
-      }
+      // 统一静默窗口：断开所有增强 observer（含 watermark），scan 产生的 DOM 变更不进任何队列
+      withEnhancePaused(() => scan());
     });
   };
-  const obs = new MutationObserver(schedule);
-  obs.observe(document.body, { childList: true, subtree: true });
+  const obs = new MutationObserver((records) => {
+    observeTick('codeblock-mo'); // 保留原始唤醒频率打点，供风暴诊断
+    if (isEnhancePaused()) return; // 静默窗口边界的排队记录早退
+    /* 精过滤：只对「新增了 <pre>」的变更做全文档 scan。
+       扩展注入的翻译浮层、广告节点、水印 span 等无关 DOM 直接忽略，
+       这是百分浏览器卡死的关键——此前任何 body 子树抖动都会触发全页 querySelectorAll。 */
+    if (!hasAddedMatching(records, 'pre')) return;
+    schedule();
+  });
+  const options: MutationObserverInit = { childList: true, subtree: true };
+  obs.observe(document.body, options);
+  const unregister = registerEnhancer(obs, document.body, options);
   return () => {
-    obs.disconnect();
+    unregister();
   };
 }

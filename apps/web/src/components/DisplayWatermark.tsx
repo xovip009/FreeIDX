@@ -12,6 +12,12 @@ import { useEffect } from 'react';
 import { useAuth } from '../store/auth';
 import { useLight } from '../store/theme';
 import { observeTick } from '../lib/ui-watchdog';
+import {
+  registerEnhancer,
+  isEnhancePaused,
+  withEnhancePaused,
+  hasAddedMatching,
+} from '../lib/dom-enhance-guard';
 
 export function DisplayWatermark() {
   const { imageWatermark, imageWatermarkText } = useLight();
@@ -27,45 +33,53 @@ export function DisplayWatermark() {
     const skipImage = (img: HTMLImageElement) =>
       isEditor(img) || img.classList.contains('em_icon') || /[?&]wm=1(?:&|$)/.test(img.getAttribute('src') ?? '');
 
-    const apply = () => {
-      raf = 0;
-      if (text) {
-        document.querySelectorAll<HTMLImageElement>('.post-body img').forEach((img) => {
-          if (skipImage(img)) return;
-          const parent = img.parentElement;
-          if (!parent || parent.classList.contains('wm-img')) return;
-          const wrap = document.createElement('span');
-          wrap.className = 'wm-img';
-          parent.insertBefore(wrap, img);
-          wrap.appendChild(img);
-        });
-      }
-      /* 配置改文字即时同步；关闭开关时还原 DOM，避免旧水印留在页面上 */
-      document.querySelectorAll<HTMLElement>('.post-body .wm-img').forEach((wrap) => {
+    /* 所有 DOM 改动放进统一静默窗口：本组件插 span/设属性产生的变更，
+       对 code-block 等所有增强 observer 一律不可见，彻底切断跨观察器 ping-pong。 */
+    const apply = () =>
+      withEnhancePaused(() => {
+        raf = 0;
         if (text) {
-          wrap.setAttribute('data-wm', text);
-          return;
+          document.querySelectorAll<HTMLImageElement>('.post-body img').forEach((img) => {
+            if (skipImage(img)) return;
+            const parent = img.parentElement;
+            if (!parent || parent.classList.contains('wm-img')) return;
+            const wrap = document.createElement('span');
+            wrap.className = 'wm-img';
+            parent.insertBefore(wrap, img);
+            wrap.appendChild(img);
+          });
         }
-        const img = wrap.querySelector('img');
-        if (img) wrap.replaceWith(img);
-        else wrap.remove();
+        /* 配置改文字即时同步；关闭开关时还原 DOM，避免旧水印留在页面上 */
+        document.querySelectorAll<HTMLElement>('.post-body .wm-img').forEach((wrap) => {
+          if (text) {
+            wrap.setAttribute('data-wm', text);
+            return;
+          }
+          const img = wrap.querySelector('img');
+          if (img) wrap.replaceWith(img);
+          else wrap.remove();
+        });
       });
-    };
     const schedule = () => {
       if (!raf) raf = requestAnimationFrame(apply);
     };
     schedule();
-    /* 只在正文区域发生 DOM 变化时重扫，编辑器输入不再触发全文档 querySelectorAll */
+    /* 精过滤：只对正文区域「新增了图片」的变更重扫。
+       扩展注入的浮层/广告/水印节点不再触发全文档 querySelectorAll。 */
     const obs = new MutationObserver((records) => {
-      observeTick('watermark-mo');
+      observeTick('watermark-mo'); // 保留原始唤醒频率打点
+      if (isEnhancePaused()) return; // 静默窗口边界的排队记录早退
+      if (!hasAddedMatching(records, 'img')) return;
       if (records.some((r) => {
         const target = r.target;
         return target instanceof Element && !!target.closest('.post-body') && !isEditor(target);
       })) schedule();
     });
-    obs.observe(document.body, { childList: true, subtree: true });
+    const options: MutationObserverInit = { childList: true, subtree: true };
+    obs.observe(document.body, options);
+    const unregister = registerEnhancer(obs, document.body, options);
     return () => {
-      obs.disconnect();
+      unregister();
       if (raf) cancelAnimationFrame(raf);
     };
   }, [text]);
